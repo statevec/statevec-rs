@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "worker.rs"]
 mod worker;
+#[path = "logger.rs"]
+mod logger;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
 const TARGET: &str = "x86_64-unknown-linux-gnu";
@@ -17,8 +19,9 @@ const TARGET: &str = "aarch64-unknown-linux-gnu";
 #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_os = "linux", target_env = "gnu")))]
 const TARGET: &str = "unsupported";
 
-/// Macro support; not a wrapper for arbitrary foreign tables.
-pub struct ProjectorExportTable(SvProjector);
+/// Macro support; not a wrapper for arbitrary foreign tables. Every table is
+/// the logged table, so its labels are empty unless built with `declaring`.
+pub struct ProjectorExportTable(SvProjectorLogged);
 // SAFETY: only immutable static target bytes and monomorphized SDK functions.
 unsafe impl Sync for ProjectorExportTable {}
 impl ProjectorExportTable {
@@ -27,43 +30,104 @@ impl ProjectorExportTable {
     /// this same `M`, or never report success. The table's `prepare` and
     /// `destroy_configured` read every handle it returns as `M`'s configured
     /// value.
-    pub const unsafe fn new<M: ProjectorModule>(configure: unsafe extern "C" fn(SvBytes, SvBytes, *mut *mut c_void) -> SvStatus) -> Self {
-        Self(SvProjector {
-            h: SvHeader {
-                abi_major: PROJECTOR_ABI_MAJOR,
-                kind: PROJECTOR_KIND,
-                table_bytes: size_of::<SvProjector>() as u64,
-                provided_caps: PROJECTOR_BASE_CAPABILITIES
-                    | inputs::support(M::SUPPORTED_HISTORY_MODES)
-                    | match M::SCHEMA_COMPATIBILITY {
-                        SchemaCompatibility::Exact => 0,
-                        SchemaCompatibility::Additive => ADDITIVE_CAPABILITY,
+    pub const unsafe fn new<M: ProjectorModule>(
+        configure: unsafe extern "C" fn(SvBytes, SvBytes, *mut *mut c_void) -> SvStatus,
+    ) -> Self {
+        Self(SvProjectorLogged {
+            described: SvProjectorDescribed {
+                base: SvProjector {
+                    h: SvHeader {
+                        abi_major: PROJECTOR_ABI_MAJOR,
+                        kind: PROJECTOR_KIND,
+                        table_bytes: size_of::<SvProjectorLogged>() as u64,
+                        provided_caps: PROJECTOR_BASE_CAPABILITIES
+                            | PROJECTOR_METADATA_CAPABILITY
+                            | PROJECTOR_LOG_CAPABILITY
+                            | inputs::support(M::SUPPORTED_HISTORY_MODES)
+                            | match M::SCHEMA_COMPATIBILITY {
+                                SchemaCompatibility::Exact => 0,
+                                SchemaCompatibility::Additive => ADDITIVE_CAPABILITY,
+                            },
+                        // The logged layout refuses a host that does not know it.
+                        // Only an opted-in module also pins its learner to a host
+                        // that offers the continuous state.
+                        required_caps: PROJECTOR_BASE_CAPABILITIES
+                            | PROJECTOR_LOG_CAPABILITY
+                            | if M::USES_CONTINUOUS_STATE { CONTINUOUS_STATE_CAPABILITY } else { 0 },
                     },
-                required_caps: PROJECTOR_BASE_CAPABILITIES,
+                    build_target: SvBytes { ptr: TARGET.as_ptr(), len: TARGET.len() as u64 },
+                    configure: Some(configure),
+                    prepare: Some(prepare::<M>),
+                    start: Some(worker::start::<<M::Configured as ConfiguredProjector>::Prepared>),
+                    request_stop: Some(worker::request_stop),
+                    poll_worker: Some(worker::poll),
+                    join: Some(worker::join),
+                    destroy_prepared: Some(
+                        destroy::<PreparedHolding<<M::Configured as ConfiguredProjector>::Prepared>>,
+                    ),
+                    destroy_configured: Some(destroy::<Configured<M::Configured>>),
+                    decoder_idl: Some(decoder_idl::<M>),
+                },
+                name: SvBytes::EMPTY,
+                revision: SvBytes::EMPTY,
             },
-            build_target: SvBytes { ptr: TARGET.as_ptr(), len: TARGET.len() as u64 },
-            configure: Some(configure), prepare: Some(prepare::<M>), start: Some(worker::start::<<M::Configured as ConfiguredProjector>::Prepared>),
-            request_stop: Some(worker::request_stop), poll_worker: Some(worker::poll), join: Some(worker::join),
-            destroy_prepared: Some(destroy::<PreparedHolding<<M::Configured as ConfiguredProjector>::Prepared>>),
-            destroy_configured: Some(destroy::<Configured<M::Configured>>),
-            decoder_idl: Some(decoder_idl::<M>),
+            install_log: Some(logger::install_log),
         })
+    }
+    /// The same table, declaring the package's name and revision. Evaluated in
+    /// a `static`, a label over its limit or with a NUL fails the build.
+    pub const fn declaring(mut self, name: &'static str, revision: &'static str) -> Self {
+        assert!(name.len() as u64 <= MAX_PROJECTOR_NAME_BYTES, "a Projector name is at most 128 bytes");
+        assert!(revision.len() as u64 <= MAX_PROJECTOR_REVISION_BYTES, "a Projector revision is at most 4096 bytes");
+        assert!(!holds_nul(name) && !holds_nul(revision), "a Projector name or revision holds no NUL");
+        self.0.described.name = SvBytes { ptr: name.as_ptr(), len: name.len() as u64 };
+        self.0.described.revision = SvBytes { ptr: revision.as_ptr(), len: revision.len() as u64 };
+        self
     }
     /// # Safety
     /// Caller lends a disjoint writable discovery output of `out_bytes` bytes.
     pub unsafe fn discover(&'static self, out_bytes: u64, out: *mut SvDiscovery) -> u32 {
         if out_bytes != size_of::<SvDiscovery>() as u64 || pointer(out).is_err() { return 1; }
         // SAFETY: extent and `pointer(out)` checked above; the caller lends `out` writable and unaliased, and
-        // the table address written is `'static`.
-        unsafe { out.write(SvDiscovery { table: (&self.0 as *const SvProjector).cast(), table_bytes: size_of::<SvProjector>() as u64 }); }
+        // the table address written is `'static`. The header states the extent: the whole logged table.
+        unsafe {
+            out.write(SvDiscovery {
+                table: (&self.0 as *const SvProjectorLogged).cast(),
+                table_bytes: self.0.described.base.h.table_bytes,
+            });
+        }
         0
     }
+}
+
+const fn holds_nul(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0 { return true; }
+        index += 1;
+    }
+    false
 }
 
 struct Configured<C> { value: C, _allocation: u8 }
 struct PreparedHolding<P> { pending: Arc<Mutex<Option<P>>>, binding: Binding }
 #[derive(Clone, Copy)]
-struct Binding { identity: SvProjectionIdentity, peer_id: u64, projector_id: SvProjectorId, mode: u32 }
+struct Binding { identity: SvProjectionIdentity, peer_id: u64, projector_id: SvProjectorId, mode: u32, request: SvRecovery }
+impl Binding {
+    /// The host's start instruction answers the request prepared here: entries
+    /// for a history request, the state at exactly the requested offset for a
+    /// continuous-state request, and a rebuild for a latest-state request.
+    fn admits(&self, instruction: crate::StartInstruction) -> bool {
+        use crate::StartInstruction as I;
+        match (self.request.tag, instruction) {
+            (recovery_tag::HISTORY_FROM_GENESIS | recovery_tag::HISTORY_FROM_OFFSET, I::DeliverEntries) => true,
+            (recovery_tag::HISTORY_WITH_STATE, I::ContinuousState { target }) => target == self.request.offset.raft_index,
+            (recovery_tag::LATEST_STATE, I::Rebuild { .. }) => true,
+            _ => false,
+        }
+    }
+}
 
 fn caught(f: impl FnOnce() -> SvStatus) -> SvStatus {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
@@ -141,11 +205,15 @@ unsafe extern "C" fn prepare<M: ProjectorModule>(raw: *const c_void, context: *c
         // never unwind its potentially panicking destructor during another unwind.
         let metadata = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let result = SvRecovery::encode(&value.start_request())?;
+            if result.tag == recovery_tag::HISTORY_WITH_STATE && !M::USES_CONTINUOUS_STATE {
+                return Err(A::UnsupportedCapabilities { required: CONTINUOUS_STATE_CAPABILITY });
+            }
             let valid_mode = matches!((context.recovery_mode, result.tag),
-                (recovery_mode::CONTINUOUS_HISTORY, recovery_tag::HISTORY_FROM_GENESIS | recovery_tag::HISTORY_FROM_OFFSET)
+                (recovery_mode::CONTINUOUS_HISTORY, recovery_tag::HISTORY_FROM_GENESIS | recovery_tag::HISTORY_FROM_OFFSET | recovery_tag::HISTORY_WITH_STATE)
                 | (recovery_mode::LATEST_STATE_ONLY, recovery_tag::LATEST_STATE));
             if !valid_mode { return Err(A::BindingMismatch); }
-            if result.tag == recovery_tag::HISTORY_FROM_OFFSET && (result.offset.cluster != context.identity.cluster || result.offset.projector_id != context.projector_id) {
+            let carries_offset = matches!(result.tag, recovery_tag::HISTORY_FROM_OFFSET | recovery_tag::HISTORY_WITH_STATE);
+            if carries_offset && (result.offset.cluster != context.identity.cluster || result.offset.projector_id != context.projector_id) {
                 return Err(A::BindingMismatch);
             }
             Ok((result, SvDeliveryLimits::from(value.delivery_limits())))
@@ -164,6 +232,7 @@ unsafe extern "C" fn prepare<M: ProjectorModule>(raw: *const c_void, context: *c
         };
         let holding = Box::new(PreparedHolding { pending: Arc::new(Mutex::new(Some(value))), binding: Binding {
             identity: context.identity, peer_id: context.peer_id, projector_id: context.projector_id, mode: context.recovery_mode,
+            request: rec,
         } });
         // SAFETY: all three outputs passed `pointer` above; the boxed handle passes to the host once, on success.
         unsafe { recovery.write(rec); limits.write(bound); out.write(Box::into_raw(holding).cast()); }
@@ -187,9 +256,31 @@ unsafe extern "C" fn destroy<T>(out: *mut *mut c_void) -> SvStatus {
 }
 
 /// Export one unit-struct module. The SDK owns the C lifecycle and scoped borrows.
+///
+/// The table declares the package's name and revision: by default the
+/// exporting crate's Cargo `name` and `version`, or the given `name` and
+/// `revision` (string constants, for example a version with its source
+/// revision). A name is at most 128 bytes and a revision at most 4096, with
+/// no NUL; a longer label fails the build. The labels are for operators; the
+/// artifact digest identifies the package.
+///
+/// ```ignore
+/// statevec_projector_api::export_projector_plugin!(Module);
+/// statevec_projector_api::export_projector_plugin!(Module, revision = "0.1.0+bf8eda8");
+/// ```
 #[macro_export]
 macro_rules! export_projector_plugin {
-    ($module:ident) => {
+    ($module:ident $(,)?) => {
+        $crate::export_projector_plugin!($module, name = ::core::env!("CARGO_PKG_NAME"),
+            revision = ::core::env!("CARGO_PKG_VERSION"));
+    };
+    ($module:ident, name = $name:expr $(,)?) => {
+        $crate::export_projector_plugin!($module, name = $name, revision = ::core::env!("CARGO_PKG_VERSION"));
+    };
+    ($module:ident, revision = $revision:expr $(,)?) => {
+        $crate::export_projector_plugin!($module, name = ::core::env!("CARGO_PKG_NAME"), revision = $revision);
+    };
+    ($module:ident, name = $name:expr, revision = $revision:expr $(,)?) => {
         #[cfg(panic = "abort")]
         compile_error!("StateVec Projector plugins require panic = \"unwind\"");
         #[unsafe(no_mangle)]
@@ -200,7 +291,8 @@ macro_rules! export_projector_plugin {
                 unsafe { $crate::plugin::__export::configure(&MODULE, config, base, out) }
             }
             // SAFETY: `configure` forwards to `__export::configure` for `$module`.
-            static TABLE: $crate::plugin::__export::ProjectorExportTable = unsafe { $crate::plugin::__export::ProjectorExportTable::new::<$module>(configure) };
+            static TABLE: $crate::plugin::__export::ProjectorExportTable =
+                unsafe { $crate::plugin::__export::ProjectorExportTable::new::<$module>(configure) }.declaring($name, $revision);
             // SAFETY: caller supplies a valid fixed discovery output.
             unsafe { TABLE.discover(out_bytes, out) }
         }

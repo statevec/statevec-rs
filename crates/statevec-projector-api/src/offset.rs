@@ -57,6 +57,9 @@ pub enum ConsumeOffsetError {
     DuplicateProperty { field: OffsetField },
     MissingProperty { field: OffsetField },
     FormatUnsupported,
+    /// The file starts with the pre-rename `format=` and `version=` lines,
+    /// now `format_type=` and `format_version=`.
+    RenamedEnvelope,
     VersionUnsupported { observed: u16 },
     InvalidInteger { field: OffsetField },
     ClusterIdentity,
@@ -133,7 +136,7 @@ impl ConsumeOffset {
     pub fn encode_properties(&self) -> Result<Vec<u8>, ConsumeOffsetError> {
         self.validate()?;
         let bytes = format!(
-            "format={PROPERTIES_FORMAT}\nversion={PROTOCOL_NUMBER}\ncluster_id={}\nprojector_id={}\nraft_term={}\nraft_index={}\n",
+            "format_type={PROPERTIES_FORMAT}\nformat_version={PROTOCOL_NUMBER}\ncluster_id={}\nprojector_id={}\nraft_term={}\nraft_index={}\n",
             self.cluster_id, self.projector_id, self.raft_term, self.raft_index,
         ).into_bytes();
         check_length(bytes.len())?;
@@ -148,10 +151,14 @@ impl ConsumeOffset {
     pub fn decode_properties(bytes: &[u8]) -> Result<Self, ConsumeOffsetError> {
         check_length(bytes.len())?;
         let mut lines = bytes.splitn(3, |&byte| byte == b'\n');
-        if lines.next().and_then(|line| line.strip_prefix(b"format=")) != Some(PROPERTIES_FORMAT.as_bytes()) {
+        let first = lines.next();
+        if first.is_some_and(|line| line.starts_with(b"format=")) {
+            return Err(ConsumeOffsetError::RenamedEnvelope);
+        }
+        if first.and_then(|line| line.strip_prefix(b"format_type=")) != Some(PROPERTIES_FORMAT.as_bytes()) {
             return Err(ConsumeOffsetError::FormatUnsupported);
         }
-        let version = lines.next().and_then(|line| line.strip_prefix(b"version="))
+        let version = lines.next().and_then(|line| line.strip_prefix(b"format_version="))
             .and_then(|number| std::str::from_utf8(number).ok())
             .filter(|number| number.bytes().all(|byte| byte.is_ascii_digit()) &&
                 (number.len() <= 1 || !number.starts_with('0')))

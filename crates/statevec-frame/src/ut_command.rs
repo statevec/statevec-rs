@@ -84,6 +84,38 @@ fn valid_command_keeps_current_wire_bytes() {
     );
 }
 
+#[test]
+fn fire_due_keeps_its_literal_wire_bytes() {
+    let encoded = encode_fire_due_command(17);
+
+    assert_eq!(encoded.payload_codec, PayloadCodec::runtime_binary_v0());
+    assert_eq!(
+        encoded.payload_bytes.as_ref(),
+        &[
+            b'S', b'V', b'C', b'M', b'D', b'P', b'A', b'Y', 1, 0, 0x04, 0xF0, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0,
+        ]
+    );
+}
+
+#[test_case(b""; "parameterless")]
+#[test_case(b"x"; "with_payload")]
+fn only_the_envelope_decoder_admits_fire_due(body: &[u8]) {
+    let payload = runtime_binary_v0_payload(1, SYSTEM_SCHEDULE_COMMAND_KIND, 17, 0, body);
+
+    let envelope = CommandDecoder
+        .decode_envelope(&payload)
+        .expect("engine dispatch decides a trigger's placement");
+
+    assert_eq!(
+        envelope,
+        CommandEnvelope { command_kind: SYSTEM_SCHEDULE_COMMAND_KIND, ext_seq: 17, ref_ext_time_us: 0, payload: body }
+    );
+    let refused = || CommandPayloadError::InvalidKind { kind: SYSTEM_SCHEDULE_COMMAND_KIND };
+    assert_eq!(CommandDecoder.decode_checked(&payload).unwrap_err(), refused());
+    assert!(matches!(CommandDecoder.decode_checked_fields(&payload), Err(error) if error == refused()));
+}
+
 fn runtime_binary_v0_payload(
     flags: u16,
     command_kind: u16,

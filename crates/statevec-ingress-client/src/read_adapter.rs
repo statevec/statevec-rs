@@ -3,9 +3,9 @@ use crate::client::ClientError;
 
 /// A read refusal with its observation: the least frame every read session
 /// must receive.
-const SMALLEST_READ_REPLY_BYTES: usize = ingress_api::stream_batch::HEADER_BYTES
-    + ingress_api::stream_batch::CONTEXT_BYTES
-    + ingress_api::stream_batch::READ_OBSERVATION_BYTES
+const SMALLEST_READ_REPLY_BYTES: usize = statevec_ingress_api::stream_batch::HEADER_BYTES
+    + statevec_ingress_api::stream_batch::CONTEXT_BYTES
+    + statevec_ingress_api::stream_batch::READ_OBSERVATION_BYTES
     + 1 // outcome
     + 1 // refusal tag
     + 8; // refusal argument
@@ -24,7 +24,8 @@ pub(super) fn validate_read_construction(
         return Err(ClientError::InvalidIdentity);
     }
     crate::client::validate_endpoints(endpoints)?;
-    if (maximum_frame_bytes as usize) < SMALLEST_READ_REPLY_BYTES
+    let minimum_frame_bytes = SMALLEST_READ_REPLY_BYTES.max(statevec_ingress_api::stream_batch::STREAM_STATUS_REPLY_BYTES);
+    if (maximum_frame_bytes as usize) < minimum_frame_bytes
         || !(crate::client::BATCH_CLIENT_RETRY_MIN_MS..=crate::client::BATCH_CLIENT_RETRY_MAX_MS)
             .contains(&retry_millis)
         || !(crate::client::BATCH_CLIENT_OPERATION_MIN_MS..=crate::client::BATCH_CLIENT_OPERATION_MAX_MS)

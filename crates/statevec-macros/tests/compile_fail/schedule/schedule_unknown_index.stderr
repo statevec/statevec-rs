@@ -1,0 +1,5 @@
+error: schedule index 'expiry' is not a declared index(...)
+ --> tests/compile_fail/schedule/schedule_unknown_index.rs:3:105
+  |
+3 | #[record(kind = 1, record_len = 64, index(id = 0, name = "due", fields = [due_at_ms]), schedule(index = "expiry"))]
+  |                                                                                                         ^^^^^^^^

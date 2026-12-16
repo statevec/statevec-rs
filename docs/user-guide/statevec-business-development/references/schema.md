@@ -105,6 +105,10 @@ parser rejects it.
   use 80 rather than 128. Fields are packed in index order and read by byte
   copy; `record_len` aligns the slot, not individual fields. An existing kind
   keeps its `record_len` across InPlace upgrades.
+- **Record data** is `record_len - RECORD_HEADER_SIZE`. For Bank Account,
+  `record_len = 128` leaves 104 bytes of application data. The generated
+  accessor's `DATA_LEN` and the IDL `dataSize` describe this length. SDK record
+  data and Admin `query-records` `data_hex` omit the 24-byte engine header.
 - **Field indexes** start at 1 and are contiguous. Use one `#[field(...)]` per
   field. Generics, tuple structs and `#[repr]` are not allowed.
 - **`immutable`** fields are written once, at creation, through `init_<field>`.
@@ -145,7 +149,50 @@ parser rejects it.
   `index_<name>_prefix1(..)` and `_prefix2(..)`, and `Order::<NAME>_INDEX_ID`.
   For `name = "by_account_status"`, use `Order::index_by_account_status(..)`.
 - Inside a transaction, indexes support bounded prefix counts
-  (`count_index_prefix_capped`). They are not a general query API.
+  (`count_index_prefix_capped`) and bounded prefix scans
+  (`scan_index_prefix_capped`), which visit at most `cap` system ids in index
+  order. Pass one more than the largest result you accept to prove
+  completeness. They are not a general query API: there is no cursor, range
+  continuation or unbounded scan.
+
+### Schedule tables
+
+A record with `schedule(index = "...")` is a schedule table: each row is a
+one-shot task the platform fires once its deadline passes. The named index is
+one of the record's canonical indexes and has exactly one `u64` field, the
+deadline in UNIX milliseconds.
+
+```rust
+#[record(
+    kind = 3,
+    record_len = 64,
+    unique_key(id = 0, fields = [order_id]),
+    index(id = 0, name = "due", fields = [due_at_ms]),
+    schedule(index = "due")
+)]
+pub struct HoldExpiry {
+    #[field(index = 1, immutable = true)]
+    pub order_id: u64,
+    #[field(index = 2)]
+    pub due_at_ms: u64,
+}
+```
+
+- Register, move and cancel a task with the ordinary records API: insert the
+  row, update its deadline field, or delete it. There is no task id beyond
+  the record's own keys; a unique key such as `order_id` keeps at most one
+  task per order.
+- A record has at most one schedule binding. The schedule index uses the
+  standard field encoding; registry validation refuses a native encoder on it.
+- Writing a deadline above `statevec_model::MAX_DUE_AT_MS` returns
+  `CoreAccessError::DeadlineOutOfRange` and leaves the record unchanged.
+- The binding is part of the schema identity. A Core whose schema declares
+  one must also declare the due callback in
+  [business-logic.md](business-logic.md#due-callbacks), or its load is refused.
+- An upgrade that adds, removes or moves a binding to another field needs that
+  table to be empty at activation; the activation refuses a non-empty one.
+  Keeping the binding and the deadline field is an ordinary InPlace upgrade,
+  and the target Core's callback must handle the rows already there.
 
 ### Generated record API
 

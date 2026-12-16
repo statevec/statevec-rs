@@ -13,12 +13,40 @@ use crate::model::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod value_checks;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static VALUE_VALIDATION_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Compact stable fingerprint for one schema section.
 ///
 /// Fingerprints are deterministic drift detectors for schema compatibility.
 /// They are not cryptographic hashes and should not be used as an
 /// adversarial-collision defense.
 pub type SchemaFingerprint = [u8; 16];
+
+/// Invalid target of an ordered-index read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexDeclarationError {
+    UnknownKind { kind: RecordKind },
+    UnknownIndex { kind: RecordKind, index: u8 },
+}
+
+/// A range endpoint, prefix or neighbor anchor exceeds the canonical key budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexBoundLength {
+    pub actual: u64,
+    pub maximum: u64,
+}
+
+impl IndexBoundLength {
+    pub fn check(actual: u64) -> Result<(), Self> {
+        let maximum = MAX_CANONICAL_INDEX_KEY_BYTES as u64;
+        if actual > maximum { Err(Self { actual, maximum }) } else { Ok(()) }
+    }
+}
 
 /// Failure to validate record field values before generated accessors or indexes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +78,33 @@ pub struct SchemaIdentity {
     pub event_schema_fingerprint: SchemaFingerprint,
 }
 
+/// A schedule binding resolved at registry build. Head selection and the
+/// upgrade comparison use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScheduleBinding {
+    /// The schedule table's record kind.
+    pub kind: RecordKind,
+    /// Id of the bound canonical index.
+    pub index_id: u8,
+    /// Field index, offset and length of the deadline. "Binding unchanged"
+    /// compares this, not the index id or name.
+    pub due_field: crate::FieldLocation,
+}
+
+/// Why a record's schedule binding is invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleBindingError {
+    /// The binding names no canonical index of the record.
+    UnknownIndex,
+    /// The bound index carries a native encoder. A schedule index uses only
+    /// the standard encoding, which an IDL import reproduces.
+    NativeEncoder,
+    /// The bound index has this many fields; exactly one is required.
+    FieldCount { count: usize },
+    /// The bound index field has this type; a `u64` is required.
+    FieldType { ty: FieldType },
+}
+
 /// Record kinds below this bound are found by direct index.
 const DENSE_RECORD_KINDS: usize = 1024;
 
@@ -57,6 +112,72 @@ const DENSE_RECORD_KINDS: usize = 1024;
 /// consumption, as [`GeneratedCommandAccess::validate_payload`] defines it.
 #[doc(hidden)]
 pub type CommandPayloadValidator = fn(&[u8]) -> Result<(), CommandSchemaError>;
+
+#[derive(Debug, Clone)]
+enum KeyEncoder {
+    Native(crate::KeyEncodeFn),
+    Fields(Box<[KeyField]>),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyField {
+    ty: FieldType,
+    offset: u32,
+    len: u32,
+}
+
+impl KeyEncoder {
+    fn new(def: &RecordDefinition, encode: Option<crate::KeyEncodeFn>, names: &[&str]) -> Self {
+        if let Some(encode) = encode {
+            return Self::Native(encode);
+        }
+        Self::Fields(
+            names
+                .iter()
+                .map(|name| {
+                    let field = def.field_by_name(name).expect("registered key fields were validated");
+                    KeyField { ty: field.ty, offset: field.offset, len: field.len }
+                })
+                .collect(),
+        )
+    }
+
+    #[inline]
+    fn encode(&self, data: &[u8]) -> Option<KeyBytes> {
+        match self {
+            Self::Native(encode) => Some(encode(data)),
+            Self::Fields(fields) => {
+                let mut builder = KeyBuilder::new();
+                for field in fields {
+                    push_uk_field_bytes(&mut builder, field, data)?;
+                }
+                Some(builder.finish())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordKeyEncoders {
+    // The result of encode_unique_keys follows declaration order even when
+    // the contiguous IDs were declared in a different order.
+    unique: Box<[(u8, KeyEncoder)]>,
+    canonical: Box<[KeyEncoder]>,
+}
+
+impl RecordKeyEncoders {
+    fn new(def: &RecordDefinition) -> Self {
+        let unique = def
+            .unique_keys
+            .iter()
+            .map(|key| (key.id, KeyEncoder::new(def, key.encode, key.fields)))
+            .collect();
+        let mut ordered: Vec<_> = def.canonical_indexes.iter().collect();
+        ordered.sort_unstable_by_key(|idx| idx.id);
+        let canonical = ordered.iter().map(|idx| KeyEncoder::new(def, idx.encode, idx.fields)).collect();
+        Self { unique, canonical }
+    }
+}
 
 /// Registry of all schema definitions exported by one domain schema module.
 #[derive(Debug, Clone)]
@@ -66,7 +187,13 @@ pub struct SchemaRegistry {
     /// Immutable lookup copy, sized by the largest registered low kind.
     /// Ordered iteration, fingerprints and IDL use `record_defs`.
     dense_record_defs: Box<[Option<RecordDefinition>]>,
+    /// IDL encoders whose complete input is covered by the immutable field checks.
+    dense_immutable_unique_keys: Box<[bool]>,
+    dense_key_encoders: Box<[RecordKeyEncoders]>,
+    sparse_key_encoders: BTreeMap<RecordKind, RecordKeyEncoders>,
+    value_checks: value_checks::ValueChecks,
     record_zero_spans: BTreeMap<RecordKind, Box<[crate::reserved_bytes::ZeroSpan]>>,
+    schedule_bindings: Box<[ScheduleBinding]>,
     command_defs: BTreeMap<CommandKind, CommandDefinition>,
     event_defs: BTreeMap<EventKind, EventDefinition>,
     enum_defs: BTreeMap<&'static str, EnumDefinition>,
@@ -102,6 +229,16 @@ impl SchemaRegistry {
         enum_defs: &[EnumDefinition],
     ) -> Result<Self, SchemaIdlError> {
         let record_defs = build_record_map(record_defs)?;
+        // In kind order: the map iterates by kind.
+        let schedule_bindings = record_defs
+            .values()
+            .filter_map(|definition| {
+                definition.schedule.map(|schedule| {
+                    schedule_binding(definition, schedule)
+                        .map_err(|reason| SchemaIdlError::ScheduleBinding { kind: definition.kind, reason })
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let record_zero_spans = record_defs
             .values()
             .map(|definition| {
@@ -126,15 +263,35 @@ impl SchemaRegistry {
             .max()
             .unwrap_or(0);
         let mut dense_record_defs = vec![None; dense_len].into_boxed_slice();
+        let mut dense_immutable_unique_keys = vec![false; dense_len].into_boxed_slice();
+        let mut dense_key_encoders = vec![RecordKeyEncoders::default(); dense_len].into_boxed_slice();
         for (kind, definition) in record_defs.range(..DENSE_RECORD_KINDS as RecordKind) {
+            dense_key_encoders[usize::from(*kind)] = RecordKeyEncoders::new(definition);
             dense_record_defs[usize::from(*kind)] = Some(*definition);
+            dense_immutable_unique_keys[usize::from(*kind)] = definition.unique_keys.iter().all(|key| {
+                key.encode.is_none()
+                    && key
+                        .fields
+                        .iter()
+                        .all(|name| definition.field_by_name(name).is_some_and(|field| field.immutable))
+            });
         }
 
+        let sparse_key_encoders = record_defs
+            .range(DENSE_RECORD_KINDS as RecordKind..)
+            .map(|(kind, def)| (*kind, RecordKeyEncoders::new(def)))
+            .collect();
+        let value_checks = value_checks::ValueChecks::new(&record_defs, &enum_defs, dense_len);
         Ok(Self {
             schema_version,
             record_defs,
             dense_record_defs,
+            dense_immutable_unique_keys,
+            dense_key_encoders,
+            sparse_key_encoders,
+            value_checks,
             record_zero_spans,
+            schedule_bindings,
             command_defs,
             event_defs,
             enum_defs,
@@ -257,6 +414,12 @@ impl SchemaRegistry {
         self.record_defs.values()
     }
 
+    /// The schedule bindings of all record types, ordered by kind.
+    #[inline]
+    pub fn schedule_bindings(&self) -> &[ScheduleBinding] {
+        &self.schedule_bindings
+    }
+
     /// Checked zero intervals in stable offset order, computed once at registration.
     #[doc(hidden)]
     pub fn record_zero_spans(&self, kind: RecordKind) -> Option<&[crate::reserved_bytes::ZeroSpan]> {
@@ -335,6 +498,11 @@ impl SchemaRegistry {
                 actual: data.len(),
             });
         }
+        if let Some(plan) = self.value_checks.for_definition(definition) {
+            return plan.validate(kind, data);
+        }
+        #[cfg(test)]
+        VALUE_VALIDATION_FALLBACKS.set(VALUE_VALIDATION_FALLBACKS.get() + 1);
         for field in definition.fields {
             let field_index = field.field_index;
             let layout = RecordValueError::FieldLayout { kind, field_index, offset: field.offset, len: field.len };
@@ -373,27 +541,45 @@ impl SchemaRegistry {
     /// Encodes a unique key for a record buffer when the record supports it.
     #[inline]
     pub fn encode_unique_key(&self, kind: RecordKind, data: &[u8]) -> Option<KeyBytes> {
-        let def = self.try_get(kind)?;
-        encode_unique_key(def, 0, data)
+        self.encode_unique_key_by_id(kind, 0, data)
     }
 
     /// Encodes one unique key of a record buffer, selected by its id.
     #[inline]
     pub fn encode_unique_key_by_id(&self, kind: RecordKind, uk_id: u8, data: &[u8]) -> Option<KeyBytes> {
-        let def = self.try_get(kind)?;
-        encode_unique_key(def, uk_id, data)
+        let encoders = self.key_encoders(kind)?;
+        encoders.unique.iter().find(|(id, _)| *id == uk_id)?.1.encode(data)
+    }
+
+    #[inline]
+    fn key_encoders(&self, kind: RecordKind) -> Option<&RecordKeyEncoders> {
+        self.dense_key_encoders
+            .get(usize::from(kind))
+            .or_else(|| self.sparse_key_encoders.get(&kind))
+    }
+
+    /// Once all immutable field spans have been checked for bounds and equality,
+    /// these generic encoders can only produce identical keys. Custom encoders
+    /// may access any byte and require an explicit before/after comparison.
+    #[doc(hidden)]
+    #[inline]
+    pub fn unique_keys_covered_by_immutable_fields(&self, kind: RecordKind) -> bool {
+        self.dense_immutable_unique_keys
+            .get(usize::from(kind))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Encodes all unique keys for a record buffer when the record supports them.
     #[inline]
     pub fn encode_unique_keys(&self, kind: RecordKind, data: &[u8]) -> Option<smallvec::SmallVec<[UniqueKeyBytes; 3]>> {
-        let def = self.try_get(kind)?;
-        if def.unique_keys.is_empty() {
+        let keys = &self.key_encoders(kind)?.unique;
+        if keys.is_empty() {
             return None;
         }
-        let mut out = smallvec::SmallVec::with_capacity(def.unique_keys.len());
-        for uk in normalized_unique_keys(def) {
-            out.push(UniqueKeyBytes::new(uk.id, encode_unique_key_def(def, uk, data)?));
+        let mut out = smallvec::SmallVec::with_capacity(keys.len());
+        for (id, encoder) in keys {
+            out.push(UniqueKeyBytes::new(*id, encoder.encode(data)?));
         }
         Some(out)
     }
@@ -408,66 +594,56 @@ impl SchemaRegistry {
     /// Returns whether the record kind has enough metadata for unique-key encoding.
     #[inline]
     pub fn supports_unique_key_encoding(&self, kind: RecordKind) -> bool {
-        let Some(def) = self.try_get(kind) else {
-            return false;
-        };
-        if def.unique_keys.is_empty() {
-            return false;
+        self.key_encoders(kind).is_some_and(|keys| !keys.unique.is_empty())
+    }
+
+    /// Validate a read against the active schema even when the index has no rows.
+    pub fn require_canonical_index(&self, kind: RecordKind, index: u8) -> Result<(), IndexDeclarationError> {
+        let definition = self.try_get(kind).ok_or(IndexDeclarationError::UnknownKind { kind })?;
+        if definition.canonical_indexes.iter().any(|entry| entry.id == index) {
+            Ok(())
+        } else {
+            Err(IndexDeclarationError::UnknownIndex { kind, index })
         }
-        normalized_unique_keys(def).all(|uk| uk.encode.is_some() || can_encode_uk_generic(def, &uk))
     }
 
     /// Encodes a canonical index key for a record buffer when metadata is available.
     #[inline]
     pub fn encode_canonical_index(&self, kind: RecordKind, index_id: u8, data: &[u8]) -> Option<KeyBytes> {
-        let def = self.try_get(kind)?;
-        let index = def.canonical_indexes.iter().copied().find(|index| index.id == index_id)?;
-        encode_canonical_index_def(def, index, data)
+        self.key_encoders(kind)?.canonical.get(usize::from(index_id))?.encode(data)
     }
+}
+
+// INV-CN-SCHEDULE-SELECTION: the binding is sealed on one u64 canonical
+// index with the standard encoding. The index's own checks have already run.
+fn schedule_binding(
+    def: &RecordDefinition,
+    schedule: crate::ScheduleDefinition,
+) -> Result<ScheduleBinding, ScheduleBindingError> {
+    let index = def
+        .canonical_indexes
+        .iter()
+        .find(|index| index.id == schedule.index_id)
+        .ok_or(ScheduleBindingError::UnknownIndex)?;
+    if index.encode.is_some() {
+        return Err(ScheduleBindingError::NativeEncoder);
+    }
+    let [name] = index.fields else {
+        return Err(ScheduleBindingError::FieldCount { count: index.fields.len() });
+    };
+    let field = def.field_by_name(name).ok_or(ScheduleBindingError::UnknownIndex)?;
+    if field.ty != FieldType::U64 {
+        return Err(ScheduleBindingError::FieldType { ty: field.ty });
+    }
+    Ok(ScheduleBinding {
+        kind: def.kind,
+        index_id: index.id,
+        due_field: crate::FieldLocation { field_index: field.field_index, offset: field.offset, len: field.len },
+    })
 }
 
 fn normalized_unique_keys(def: &RecordDefinition) -> impl Iterator<Item = UniqueKeyDefinition> + '_ {
     def.unique_keys.iter().copied()
-}
-
-fn encode_unique_key(def: &RecordDefinition, uk_id: u8, data: &[u8]) -> Option<KeyBytes> {
-    let uk = normalized_unique_keys(def).find(|uk| uk.id == uk_id)?;
-    encode_unique_key_def(def, uk, data)
-}
-
-fn encode_unique_key_def(def: &RecordDefinition, uk: UniqueKeyDefinition, data: &[u8]) -> Option<KeyBytes> {
-    if let Some(encode) = uk.encode {
-        return Some(encode(data));
-    }
-    encode_uk_generic(def, uk, data)
-}
-
-fn encode_canonical_index_def(
-    def: &RecordDefinition,
-    index: CanonicalIndexDefinition,
-    data: &[u8],
-) -> Option<KeyBytes> {
-    if let Some(encode) = index.encode {
-        return Some(encode(data));
-    }
-    encode_key_fields_generic(def, index.fields, data)
-}
-
-fn encode_uk_generic(def: &RecordDefinition, uk_def: UniqueKeyDefinition, data: &[u8]) -> Option<KeyBytes> {
-    if !can_encode_key_fields_generic(def, uk_def.fields) {
-        return None;
-    }
-
-    encode_key_fields_generic(def, uk_def.fields, data)
-}
-
-fn encode_key_fields_generic(def: &RecordDefinition, fields: &[&'static str], data: &[u8]) -> Option<KeyBytes> {
-    let mut builder = KeyBuilder::new();
-    for field_name in fields {
-        let field = def.field_by_name(field_name)?;
-        push_uk_field_bytes(&mut builder, field, data)?;
-    }
-    Some(builder.finish())
 }
 
 fn can_encode_uk_generic(def: &RecordDefinition, uk: &UniqueKeyDefinition) -> bool {
@@ -500,7 +676,9 @@ fn can_encode_key_fields_generic(def: &RecordDefinition, fields: &[&'static str]
     true
 }
 
-fn encoded_key_fields_len(def: &RecordDefinition, fields: &[&'static str]) -> Option<usize> {
+/// Fixed byte width produced by the standard field encoder. A native callback chooses its own encoding.
+#[doc(hidden)]
+pub fn encoded_key_fields_len(def: &RecordDefinition, fields: &[&'static str]) -> Option<usize> {
     let mut len = 0usize;
     for field_name in fields {
         let field = def.field_by_name(field_name)?;
@@ -522,7 +700,7 @@ fn encoded_key_field_len(field: &FieldDefinition) -> Option<usize> {
     }
 }
 
-fn push_uk_field_bytes(builder: &mut KeyBuilder, field: &FieldDefinition, data: &[u8]) -> Option<()> {
+fn push_uk_field_bytes(builder: &mut KeyBuilder, field: &KeyField, data: &[u8]) -> Option<()> {
     let offset = field.offset as usize;
     match field.ty {
         FieldType::Bool => builder.push_u8(u8::from(read_bool(data, offset).ok()?)),
@@ -917,6 +1095,12 @@ fn fingerprint_record_defs(defs: impl IntoIterator<Item = RecordDefinition>) -> 
         fp.write_u32(def.reserved_fields.len() as u32);
         for field in def.reserved_fields {
             write_record_field(&mut fp, field);
+        }
+        // A record without a binding writes nothing, so its fingerprint is
+        // the one it had before bindings existed.
+        if let Some(schedule) = def.schedule {
+            fp.write_str("schedule");
+            fp.write_u8(schedule.index_id);
         }
     }
     fp.finish()

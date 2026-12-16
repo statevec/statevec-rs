@@ -68,6 +68,7 @@ impl SvStatus {
     pub const SUCCESS: Self = Self { tag: 0, cause: 0, detail: [0; 3] };
 
     /// Only the all-zero record is success, not merely tag zero.
+    #[inline]
     pub fn is_success(self) -> bool {
         self == Self::SUCCESS
     }
@@ -266,11 +267,31 @@ impl SvStatus {
                 offset: self.u32(1)?,
                 len: self.u32(2)?,
             }),
+            24 => {
+                self.require_zero(2)?;
+                CoreAccessError::UnknownCanonicalIndex { kind: self.u16(0)?, index: self.u8(1)? }
+            }
+            25 => {
+                self.require_zero(2)?;
+                CoreAccessError::IndexBoundLength(statevec_model::registry::IndexBoundLength {
+                    actual: self.detail[0],
+                    maximum: self.detail[1],
+                })
+            }
             23 => {
                 self.require_zero(0)?;
                 self.require_zero(1)?;
                 self.require_zero(2)?;
                 CoreAccessError::MigrationWriteForbidden
+            }
+            26 => {
+                self.bounded(0, (1 << 48) - 1)?;
+                self.require_zero(2)?;
+                CoreAccessError::DeadlineOutOfRange {
+                    kind: self.detail[0] as u16,
+                    field_index: (self.detail[0] >> 16) as u32,
+                    due_at_ms: self.detail[1],
+                }
             }
             _ => return Err(self.unknown_cause()),
         })
@@ -353,6 +374,8 @@ impl From<&CoreAccessError> for SvStatus {
                 (21, [kind.into(), expected as u64, actual as u64])
             }
             CoreAccessError::SchemaMissing { kind } => (2, [kind.into(), 0, 0]),
+            CoreAccessError::UnknownCanonicalIndex { kind, index } => (24, [kind.into(), index.into(), 0]),
+            CoreAccessError::IndexBoundLength(length) => (25, [length.actual, length.maximum, 0]),
             CoreAccessError::UnknownUniqueKey { kind, unique_key_id } => (3, [kind.into(), unique_key_id.into(), 0]),
             CoreAccessError::MissingRecord { key } => (4, [key.kind.into(), key.sys_id, 0]),
             CoreAccessError::SysIdAlreadyUsed { sys_id } => (5, [sys_id, 0, 0]),
@@ -381,6 +404,9 @@ impl From<&CoreAccessError> for SvStatus {
             },
             CoreAccessError::UniqueKeyConflict { kind, unique_key_id, sys_id, existing_sys_id } => {
                 (13, [pack_kind_field(kind, unique_key_id.into()), sys_id, existing_sys_id])
+            }
+            CoreAccessError::DeadlineOutOfRange { kind, field_index, due_at_ms } => {
+                (26, [pack_kind_field(kind, field_index), due_at_ms, 0])
             }
             CoreAccessError::RecordValues(ref source) => match *source {
                 RecordValueError::PayloadTooShort { kind, required, actual } => {

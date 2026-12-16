@@ -3,7 +3,7 @@ use std::net::TcpListener;
 use std::process::Command;
 use std::time::Duration;
 
-use statevec_ingress_client::{BatchConnectIo, BatchTcpWorker};
+use statevec_ingress_client::manual::{BatchConnectIo, BatchTcpWorker};
 
 fn command(program: &str, args: &[&str]) -> String {
     let output = Command::new(program).args(args).output().unwrap();

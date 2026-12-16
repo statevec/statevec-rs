@@ -11,8 +11,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
-ingress_api.workspace = true
-statevec_frame = { package = "statevec-frame", version = "1.0.0-rc.1", path = "../statevec-frame" }
+statevec_ingress_api.workspace = true
+statevec_frame = { package = "statevec-frame", version = "1.0.0-rc.2", path = "../statevec-frame" }
 statevec_model.workspace = true
 socket2 = { workspace = true, features = ["all"] }
 polling.workspace = true
@@ -26,4 +26,4 @@ serde.workspace = true
 serde_json.workspace = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(statevec_internal_tests)'] }

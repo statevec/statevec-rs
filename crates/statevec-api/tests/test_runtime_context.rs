@@ -111,6 +111,7 @@ impl RecordSchema for Asset {
             canonical_indexes: &[],
             fields: &FIELDS,
             reserved_fields: &[],
+            schedule: None,
         };
         &DEF
     }
@@ -211,6 +212,9 @@ struct MockRuntimeHostContext {
     next_sys_id: u64,
     records: BTreeMap<(RecordKind, u64), Vec<u8>>,
     events: Vec<(EventKind, Vec<u8>)>,
+    event_attempts: usize,
+    reject_event: bool,
+    visits: Option<usize>,
 }
 
 impl MockRuntimeHostContext {
@@ -245,7 +249,9 @@ impl RuntimeHostContext for MockRuntimeHostContext {
         let Some(data) = self.records.get(&(record_kind, sys_id)) else {
             return Ok(false);
         };
-        f(data);
+        for _ in 0..self.visits.unwrap_or(1) {
+            f(data);
+        }
         Ok(true)
     }
 
@@ -261,7 +267,9 @@ impl RuntimeHostContext for MockRuntimeHostContext {
         let Some(data) = self.asset_record_by_uk(uk) else {
             return Ok(false);
         };
-        f(data);
+        for _ in 0..self.visits.unwrap_or(1) {
+            f(data);
+        }
         Ok(true)
     }
 
@@ -278,7 +286,9 @@ impl RuntimeHostContext for MockRuntimeHostContext {
         self.next_sys_id += 1;
 
         let mut data = vec![0u8; AssetAccess::LEN];
-        init(&mut data);
+        for _ in 0..self.visits.unwrap_or(1) {
+            init(&mut data);
+        }
         self.records.insert((record_kind, sys_id), data);
 
         Ok(RecordKey { kind: record_kind, sys_id })
@@ -293,10 +303,13 @@ impl RuntimeHostContext for MockRuntimeHostContext {
         if record_kind != Asset::KIND {
             return Err(RuntimeHostError::new("unexpected record kind"));
         }
+        let visits = self.visits.unwrap_or(1);
         let Some(data) = self.asset_record_mut_by_uk(uk) else {
             return Ok(false);
         };
-        f(data);
+        for _ in 0..visits {
+            f(data);
+        }
         Ok(true)
     }
 
@@ -313,6 +326,10 @@ impl RuntimeHostContext for MockRuntimeHostContext {
     }
 
     fn emit_typed_event_raw(&mut self, event_kind: EventKind, payload: &[u8]) -> Result<(), RuntimeHostError> {
+        self.event_attempts += 1;
+        if self.reject_event {
+            return Err(RuntimeHostError::new("event capacity exhausted"));
+        }
         self.events.push((event_kind, payload.to_vec()));
         Ok(())
     }
@@ -333,6 +350,36 @@ impl RuntimeHostContext for MockRuntimeHostContext {
     ) -> Result<statevec_api::CanonicalIndexCount, RuntimeHostError> {
         Err(RuntimeHostError::new("mock does not support canonical indexes"))
     }
+
+    fn first_index_in_range_raw(
+        &self,
+        _kind: RecordKind,
+        _index: u8,
+        _start: &[u8],
+        _end: &[u8],
+    ) -> Result<statevec_api::IndexRangeEdge, RuntimeHostError> {
+        Err(RuntimeHostError::new("mock does not support canonical indexes"))
+    }
+
+    fn last_index_in_range_raw(
+        &self,
+        _kind: RecordKind,
+        _index: u8,
+        _start: &[u8],
+        _end: &[u8],
+    ) -> Result<statevec_api::IndexRangeEdge, RuntimeHostError> {
+        Err(RuntimeHostError::new("mock does not support canonical indexes"))
+    }
+
+    fn index_neighbor_raw(
+        &self,
+        _kind: RecordKind,
+        _index: u8,
+        _key: &[u8],
+        _direction: statevec_api::IndexKeyDirection,
+    ) -> Result<statevec_api::IndexNeighbor, RuntimeHostError> {
+        Err(RuntimeHostError::new("mock does not support canonical indexes"))
+    }
 }
 
 #[test]
@@ -341,6 +388,85 @@ fn custom_host_explicitly_refuses_unavailable_time_through_the_typed_bridge() {
     let host = MockRuntimeHostContext::new();
     let typed: &dyn RuntimeHostContext = &host;
     assert_eq!(typed.ref_tx_time_ns(), Err(ReferenceTimeUnavailable));
+}
+
+#[test]
+fn typed_event_preserves_host_refusal_and_acceptance() {
+    use statevec_api::TypedTxContext;
+    let mut host = MockRuntimeHostContext::new();
+    let payload = AssetCreated::builder().set_asset_id(7).build();
+    host.reject_event = true;
+    let tx = &mut host as &mut dyn RuntimeHostContext;
+    assert_eq!(
+        TypedTxContext::emit_typed_event::<AssetCreated>(tx, payload.clone()),
+        Err(RuntimeHostError::new("event capacity exhausted"))
+    );
+    assert_eq!(host.event_attempts, 1);
+    assert!(host.events.is_empty());
+    host.reject_event = false;
+    let tx = &mut host as &mut dyn RuntimeHostContext;
+    assert_eq!(TypedTxContext::emit_typed_event::<AssetCreated>(tx, payload.clone()), Ok(()));
+    assert_eq!(host.event_attempts, 2);
+    assert_eq!(host.events, [(AssetCreated::KIND, payload)]);
+}
+
+#[test_case::test_case(0; "missing")]
+#[test_case::test_case(1; "once")]
+#[test_case::test_case(2; "twice")]
+fn typed_create_checks_the_host_initializer_count(visits: usize) {
+    use statevec_api::TypedTxContext;
+    let mut host = MockRuntimeHostContext::new();
+    host.visits = Some(visits);
+    let tx = &mut host as &mut dyn RuntimeHostContext;
+    let mut calls = 0;
+    let result = TypedTxContext::update_or_create_typed_by_unique_key::<Asset, _, _, _, _>(
+        tx,
+        Asset::unique_key(7),
+        |_| panic!("no existing asset"),
+        |row| {
+            calls += 1;
+            row.init_asset_id(7);
+            42
+        },
+    );
+    assert_eq!(calls, visits.min(1));
+    if visits == 1 {
+        assert_eq!(result, Ok(42));
+    } else {
+        assert!(result.is_err());
+    }
+}
+
+#[test_case::test_case(0; "missing")]
+#[test_case::test_case(1; "once")]
+#[test_case::test_case(2; "twice")]
+fn typed_access_checks_the_host_visit_count(visits: usize) {
+    use statevec_api::TypedTxContext;
+    let mut host = MockRuntimeHostContext::new();
+    let key = host
+        .create_typed::<Asset, _>(|row| {
+            row.init_asset_id(7);
+        })
+        .unwrap();
+    host.visits = Some(visits);
+    let tx = &mut host as &mut dyn RuntimeHostContext;
+    let mut calls = 0;
+    let mut visit = || {
+        calls += 1;
+        42
+    };
+    for result in [
+        TypedTxContext::with_read_typed::<Asset, _, _>(tx, key.sys_id, |_| visit()),
+        TypedTxContext::with_read_typed_by_unique_key::<Asset, _, _, _>(tx, Asset::unique_key(7), |_| visit()),
+        TypedTxContext::update_typed_by_unique_key::<Asset, _, _, _>(tx, Asset::unique_key(7), |_| visit()),
+    ] {
+        if visits == 1 {
+            assert_eq!(result, Ok(Some(42)));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    assert_eq!(calls, 3 * visits.min(1));
 }
 
 // Covers CE-01..CE-06 and PLG-01..PLG-08 for runtime-host context boundaries.

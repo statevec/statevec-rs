@@ -1,7 +1,7 @@
 //! Immutable V1 client intent. Decoding grants no proposal or commit authority.
 
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     EngineCommandPayload, InputRef, PayloadCodec, RUNTIME_BINARY_V0_CODEC_ID, RUNTIME_BINARY_V0_CODEC_VERSION,
@@ -9,9 +9,9 @@ use crate::{
 
 const MAGIC: &[u8; 8] = b"SVBATCHR";
 const CODEC_TAG: u16 = 1;
-/// Magic, zero reserved word, codec tag, client, stream, sequence and count.
-pub const CLIENT_STREAM_BATCH_HEADER_BYTES: usize = 36;
-pub const CLIENT_STREAM_BATCH_COMMITMENT_BYTES: usize = 56;
+/// Magic, zero reserved word, codec tag, stream, sequence and count.
+pub const CLIENT_STREAM_BATCH_HEADER_BYTES: usize = 28;
+pub const CLIENT_STREAM_BATCH_COMMITMENT_BYTES: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -44,18 +44,38 @@ impl std::error::Error for ClientStreamBatchError {}
 /// The first identity and count derive every member's sequence. There are no
 /// independently writable member identities, end cursor or batch identifier.
 /// Server-assigned execution time and transport correlation are not client intent.
-#[derive(Debug, PartialEq, Eq)]
 pub struct ClientStreamBatch {
     first: InputRef,
     commands: Vec<EngineCommandPayload>,
+    // Derived from the two fields above on first use. They never change after
+    // construction, so the stored value is every later call's commitment. It
+    // takes no part in equality or Debug.
+    commitment: OnceLock<ClientStreamBatchCommitment>,
+}
+
+impl PartialEq for ClientStreamBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.first == other.first && self.commands == other.commands
+    }
+}
+
+impl Eq for ClientStreamBatch {}
+
+impl std::fmt::Debug for ClientStreamBatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientStreamBatch")
+            .field("first", &self.first)
+            .field("commands", &self.commands)
+            .finish()
+    }
 }
 
 /// Whole intent identity echoed by replies, not a claim of proposal or commit.
 /// The digest covers the canonical intent encoding, including range and lengths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientStreamBatchCommitment {
-    client_id: u64,
-    stream_id: u32,
+    stream_id: crate::StreamId,
     first_sequence: u64,
     count: u32,
     digest: crate::Digest32,
@@ -78,11 +98,12 @@ impl ClientStreamBatchCommitment {
         Ok(commitment_v1(first, commands.iter()))
     }
 
-    pub const fn client_id(self) -> u64 {
-        self.client_id
-    }
-    pub const fn stream_id(self) -> u32 {
+    pub const fn stream(self) -> crate::StreamId {
         self.stream_id
+    }
+
+    pub const fn stream_id(self) -> u32 {
+        self.stream_id.get()
     }
     pub const fn first_sequence(self) -> u64 {
         self.first_sequence
@@ -99,11 +120,10 @@ impl ClientStreamBatchCommitment {
 
     pub fn encode_v1(self) -> [u8; CLIENT_STREAM_BATCH_COMMITMENT_BYTES] {
         let mut bytes = [0; CLIENT_STREAM_BATCH_COMMITMENT_BYTES];
-        bytes[..8].copy_from_slice(&self.client_id.to_le_bytes());
-        bytes[8..12].copy_from_slice(&self.stream_id.to_le_bytes());
-        bytes[12..20].copy_from_slice(&self.first_sequence.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self.count.to_le_bytes());
-        bytes[24..].copy_from_slice(&self.digest.bytes());
+        bytes[..4].copy_from_slice(&self.stream_id.get().to_le_bytes());
+        bytes[4..12].copy_from_slice(&self.first_sequence.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.count.to_le_bytes());
+        bytes[16..].copy_from_slice(&self.digest.bytes());
         bytes
     }
 
@@ -115,7 +135,6 @@ impl ClientStreamBatchCommitment {
         }
         let mut remaining = bytes;
         let first = InputRef {
-            client_id: u64::from_le_bytes(take(&mut remaining)?),
             stream_id: u32::from_le_bytes(take(&mut remaining)?),
             client_seq: u64::from_le_bytes(take(&mut remaining)?),
             request_id: None,
@@ -123,8 +142,7 @@ impl ClientStreamBatchCommitment {
         let count = u32::from_le_bytes(take(&mut remaining)?);
         check_range(&first, count as usize, maximum_commands)?;
         Ok(Self {
-            client_id: first.client_id,
-            stream_id: first.stream_id,
+            stream_id: crate::StreamId::new(first.stream_id).expect("validated batch range"),
             first_sequence: first.client_seq,
             count,
             digest: crate::Digest32::new(take(&mut remaining)?),
@@ -158,7 +176,7 @@ impl ClientStreamBatch {
                 std::mem::take(codec).into_owned().into_boxed_str().into_string().into()
             };
         }
-        Ok(Self { first, commands })
+        Ok(Self { first, commands, commitment: OnceLock::new() })
     }
 
     pub fn first_input(&self) -> &InputRef {
@@ -194,8 +212,9 @@ impl ClientStreamBatch {
         (self.first, self.commands)
     }
 
+    /// Hashes the intent once per batch; later calls return the stored value.
     pub fn commitment_v1(&self) -> ClientStreamBatchCommitment {
-        commitment_v1(&self.first, self.commands.iter())
+        *self.commitment.get_or_init(|| commitment_v1(&self.first, self.commands.iter()))
     }
 
     /// Encode the complete intent or refuse it; no fitting-prefix API exists.
@@ -265,7 +284,6 @@ impl ClientStreamBatch {
             return Err(ClientStreamBatchError::UnsupportedCodecTag { observed: codec });
         }
         let first = InputRef {
-            client_id: u64::from_le_bytes(take(&mut remaining)?),
             stream_id: u32::from_le_bytes(take(&mut remaining)?),
             client_seq: u64::from_le_bytes(take(&mut remaining)?),
             request_id: None,
@@ -292,7 +310,7 @@ impl ClientStreamBatch {
                 payload_bytes: Arc::from(take_payload(&mut remaining)?),
             });
         }
-        Ok(Self { first, commands })
+        Ok(Self { first, commands, commitment: OnceLock::new() })
     }
 }
 
@@ -305,7 +323,7 @@ fn check_count(count: usize, maximum_commands: usize) -> Result<(), ClientStream
 
 fn check_range(first: &InputRef, count: usize, maximum_commands: usize) -> Result<(), ClientStreamBatchError> {
     check_count(count, maximum_commands)?;
-    if first.client_id == 0 || first.stream_id == 0 || first.client_seq == 0 {
+    if crate::StreamId::new(first.stream_id).is_none() || first.client_seq == 0 {
         return Err(ClientStreamBatchError::MissingIdentity);
     }
     if first.request_id.is_some() {
@@ -347,16 +365,31 @@ fn encoded_len<'a>(
     Ok(length)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static COMMITMENT_TRAVERSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whole-intent commitment traversals this thread made while running `work`.
+/// Development instrumentation behind `test-support`; shipping builds lack it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn count_commitment_traversals<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = COMMITMENT_TRAVERSALS.with(std::cell::Cell::get);
+    let value = work();
+    (value, COMMITMENT_TRAVERSALS.with(std::cell::Cell::get) - before)
+}
+
 fn commitment_v1<'a>(
     first: &InputRef,
     commands: impl ExactSizeIterator<Item = &'a EngineCommandPayload>,
 ) -> ClientStreamBatchCommitment {
+    #[cfg(any(test, feature = "test-support"))]
+    COMMITMENT_TRAVERSALS.with(|count| count.set(count.get() + 1));
     let count = commands.len() as u32;
     let mut digest = Sha256::new();
     emit_v1(first, commands, |bytes| digest.update(bytes));
     ClientStreamBatchCommitment {
-        client_id: first.client_id,
-        stream_id: first.stream_id,
+        stream_id: crate::StreamId::new(first.stream_id).expect("validated batch range"),
         first_sequence: first.client_seq,
         count,
         digest: crate::Digest32::new(digest.finalize().into()),
@@ -373,7 +406,6 @@ fn emit_v1<'a>(
     emit(MAGIC);
     emit(&[0, 0]);
     emit(&CODEC_TAG.to_le_bytes());
-    emit(&first.client_id.to_le_bytes());
     emit(&first.stream_id.to_le_bytes());
     emit(&first.client_seq.to_le_bytes());
     emit(&(commands.len() as u32).to_le_bytes());

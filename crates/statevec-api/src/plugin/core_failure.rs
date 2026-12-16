@@ -56,6 +56,10 @@ pub enum CoreAbiError {
     BorrowConflict,
     ReentrantCall,
     CallbackCount { expected: u64, actual: u64 },
+    /// A table in a form that an earlier release candidate wrote and this
+    /// release refuses: the 128-byte `1.0.0-rc.1` Core table, which ends
+    /// before `run_due`. Rebuild the package with the current SDK.
+    RetiredReleaseForm,
     Status(CoreStatusDecodeError),
 }
 
@@ -115,6 +119,8 @@ pub enum CoreOperation {
     HostCallback,
     InitializeCore,
     Migrate,
+    /// The schedule callback `run_due`; it returns what `run_tx` may return.
+    RunDue,
 }
 
 impl CoreOperation {
@@ -131,6 +137,7 @@ impl CoreOperation {
             Self::HostCallback => 9,
             Self::InitializeCore => 10,
             Self::Migrate => 11,
+            Self::RunDue => 12,
         }
     }
 
@@ -147,6 +154,7 @@ impl CoreOperation {
             9 => Self::HostCallback,
             10 => Self::InitializeCore,
             11 => Self::Migrate,
+            12 => Self::RunDue,
             _ => return None,
         })
     }
@@ -157,7 +165,9 @@ impl CoreOperation {
             Self::Metadata => matches!(tag, 0 | 7 | 9),
             Self::CreateInstance => matches!(tag, 0 | 7 | 9 | 11),
             Self::PreflightBatch | Self::HostCallback => matches!(tag, 0 | 2..=9),
-            Self::RunTx | Self::ValidateTxInvariants | Self::InitializeCore | Self::Migrate => matches!(tag, 0..=9),
+            Self::RunTx | Self::ValidateTxInvariants | Self::InitializeCore | Self::Migrate | Self::RunDue => {
+                matches!(tag, 0..=9)
+            }
             Self::DestroyInstance | Self::DestroyConfigured => matches!(tag, 0 | 7 | 9),
         }
     }

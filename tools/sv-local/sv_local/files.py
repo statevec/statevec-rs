@@ -9,6 +9,19 @@ import sys
 
 
 RELEASE_FORMAT = "statevec.release-manifest"
+# Every statevec document starts with these two keys.
+ENVELOPE = ("format_type", "format_version")
+
+
+def check_envelope(value, format_type, format_version, what):
+    """Refuse another format or version, naming a pre-rename document."""
+    if ("format" in value if "format_type" not in value
+            else "format_version" not in value and "version" in value):
+        raise ValueError(f"{what} uses the renamed keys format/version; regenerate it with format_type/format_version")
+    if value.get("format_type") != format_type:
+        raise ValueError(f"unsupported {what} format")
+    if type(value.get("format_version")) is not int or value["format_version"] != format_version:
+        raise ValueError(f"unsupported {what} version")
 
 
 def _object(pairs):
@@ -67,8 +80,7 @@ def record_artifacts(output, files, host_revision, sdk_revision):
 
 
 def _release_artifacts(path, manifest, profile):
-    if type(manifest.get("version")) is not int or manifest["version"] != 1:
-        raise ValueError("unsupported release manifest version")
+    check_envelope(manifest, RELEASE_FORMAT, 1, "release manifest")
     target = f"{platform.machine()}-unknown-linux-gnu"
     libc = ""
     if sys.platform == "linux":
@@ -85,8 +97,9 @@ def _release_artifacts(path, manifest, profile):
     inventory = manifest.get("files")
     roles = manifest.get("artifacts")
     declared = manifest.get("digests")
+    required = {"node", "admin", "sdk"} if version == "1.0.0-rc.1" else {"node", "admin", "package"}
     if (not isinstance(inventory, dict) or not isinstance(roles, dict)
-            or not {"node", "admin", "sdk"} <= roles.keys() or not isinstance(declared, dict)
+            or not required <= roles.keys() or not isinstance(declared, dict)
             or roles.keys() != declared.keys()):
         raise ValueError("incomplete release artifact inventory")
 
@@ -120,7 +133,7 @@ def _release_artifacts(path, manifest, profile):
 
 def checked_artifacts(path, *, sdk_revision=None, profile=None):
     spec = read(path)
-    is_release = spec.get("format") == RELEASE_FORMAT
+    is_release = spec.get("format_type", spec.get("format")) == RELEASE_FORMAT
     if is_release:
         spec = _release_artifacts(path, spec, profile)
     _revision(spec.get("host_revision"))

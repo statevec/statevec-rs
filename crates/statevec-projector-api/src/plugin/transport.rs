@@ -30,7 +30,8 @@ impl From<DeliveryLimits> for SvDeliveryLimits {
 impl SvRecovery {
     pub fn decode(self) -> Result<StartRequest, A> {
         if self.reserved != 0 { return Err(A::Reserved { actual: self.reserved.into() }); }
-        if self.tag != recovery_tag::HISTORY_FROM_OFFSET && self.offset != SvConsumeOffset::default() {
+        let carries_offset = matches!(self.tag, recovery_tag::HISTORY_FROM_OFFSET | recovery_tag::HISTORY_WITH_STATE);
+        if !carries_offset && self.offset != SvConsumeOffset::default() {
             let bytes = self.offset.cluster.iter().chain(&self.offset.projector_id.bytes)
                 .fold(0u64, |value, byte| value | u64::from(*byte));
             return Err(A::Reserved { actual: bytes | self.offset.projector_id.len | self.offset.raft_term | self.offset.raft_index });
@@ -39,6 +40,7 @@ impl SvRecovery {
             recovery_tag::HISTORY_FROM_GENESIS => Ok(StartRequest::Continuous { offset: None }),
             recovery_tag::HISTORY_FROM_OFFSET => Ok(StartRequest::Continuous { offset: Some(self.offset.decode()?) }),
             recovery_tag::LATEST_STATE => Ok(StartRequest::LatestState),
+            recovery_tag::HISTORY_WITH_STATE => Ok(StartRequest::ContinuousWithState { offset: self.offset.decode()? }),
             actual => Err(A::Flag { actual }),
         }
     }
@@ -47,6 +49,7 @@ impl SvRecovery {
             StartRequest::Continuous { offset: None } => Ok(Self { tag: recovery_tag::HISTORY_FROM_GENESIS, ..Self::default() }),
             StartRequest::Continuous { offset: Some(offset) } => Ok(Self { tag: recovery_tag::HISTORY_FROM_OFFSET, reserved: 0, offset: SvConsumeOffset::encode(offset).map_err(|_| A::InvalidHandle)? }),
             StartRequest::LatestState => Ok(Self { tag: recovery_tag::LATEST_STATE, ..Self::default() }),
+            StartRequest::ContinuousWithState { offset } => Ok(Self { tag: recovery_tag::HISTORY_WITH_STATE, reserved: 0, offset: SvConsumeOffset::encode(offset).map_err(|_| A::InvalidHandle)? }),
         }
     }
 }

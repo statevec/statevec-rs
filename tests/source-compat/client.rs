@@ -1,11 +1,14 @@
 use sdk_source_consumer::schema::Ping;
 use statevec::{CommandSchema, GeneratedCommandAccess};
 use statevec_ingress_client::{
-    BatchClient, BatchClientSettings, BatchDriverWorker, BatchEvent, BatchRetryConfig, BatchTcpWorker, BatchTerminal,
+    BatchBackground, BatchClientSettings, BatchEvent, BatchRetryConfig, BatchTerminal,
     ClientError, ClientStreamBatch, Command, DeploymentIdentity, Digest32, InputRef, ReadAnswer, ReadRecord,
-    ReadRefusal, RouteDiscoveryCounts, RouteObservation, batch_monotonic_now, encode_runtime_binary_command_payload,
+    ReadRefusal, StreamCursor,
+    encode_runtime_binary_command_payload,
 };
+use std::net::TcpListener;
 use std::num::NonZeroU128;
+use std::time::Instant;
 
 fn main() {
     const COMMANDS_PER_BATCH: u32 = 1;
@@ -13,22 +16,22 @@ fn main() {
     const OUTCOME_BYTES: u32 = 512;
     const UNAVAILABLE_REPLIES_PER_PEER: u32 = 3;
 
-    let first = InputRef { client_id: 1, stream_id: 1, client_seq: 1, request_id: None };
+    let first = InputRef { stream_id: 1, client_seq: 1, request_id: None };
     let payload = Ping::builder().set_value(42).build().expect("valid ping");
     let command = encode_runtime_binary_command_payload(&Command::new(Ping::KIND, 1, 0, payload)).expect("encode ping");
-    let batch =
-        ClientStreamBatch::try_new(first.clone(), vec![command], FRAME_BYTES as usize, COMMANDS_PER_BATCH as usize)
-            .expect("one command fits");
+    let batch = ClientStreamBatch::try_new(first, vec![command], FRAME_BYTES as usize, COMMANDS_PER_BATCH as usize)
+        .expect("one command fits");
     let mut retry = BatchRetryConfig::from(100);
     assert_eq!(retry.routing_poll_millis, 150);
     assert!((50..=500).contains(&retry.routing_poll_millis));
     retry.routing_poll_millis = 50;
-    let mut client = BatchClient::bounded(
+    let peer = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("private test endpoint");
+    let client = BatchBackground::open(
         BatchClientSettings::new(
             DeploymentIdentity::new(Digest32::new([1; 32]), Digest32::new([2; 32]), Digest32::new([3; 32])),
             NonZeroU128::MIN,
-            first,
-            vec![(1, ([127, 0, 0, 1], 7000).into())],
+            StreamCursor::restore(Digest32::new([2; 32]), 1, 1, 0).expect("a restored cursor"),
+            vec![(1, peer.local_addr().expect("bound endpoint"))],
             COMMANDS_PER_BATCH,
             FRAME_BYTES,
             OUTCOME_BYTES,
@@ -37,16 +40,11 @@ fn main() {
         .with_retry(retry)
         .with_operation_millis(5000)
         .with_lifetime_millis(120000),
-        batch_monotonic_now,
     )
     .expect("valid client settings");
-    let observation: Option<&RouteObservation> = client.route_observation();
-    assert!(observation.is_none());
-    let discovery: RouteDiscoveryCounts = client.route_discovery();
-    assert_eq!((discovery.visits, discovery.successors), (0, 0));
-    let returned = client.try_submit(batch).expect_err("the client has no connection yet");
-    assert!(matches!(returned.reason, ClientError::NotConnected));
-    if let Some(BatchEvent::Terminal(terminal)) = client.poll_event() {
+    let returned = client.submit_until(batch, Instant::now()).expect_err("expired local admission");
+    assert!(matches!(returned.reason, ClientError::AdmissionDeadlineExpired));
+    if let Some(BatchEvent::Terminal(terminal)) = client.poll_event().expect("open writer") {
         let label = match terminal {
             BatchTerminal::Applied { .. } => "applied",
             BatchTerminal::ExactAppliedResultUnavailable { .. } => "applied without member results",
@@ -68,7 +66,4 @@ fn main() {
         _ => None,
     };
     assert_eq!(diagnostic, Some((u8::MAX, 7)));
-
-    let mut driver = BatchDriverWorker::new(BatchTcpWorker::new().expect("TCP readiness port"));
-    let _ = driver.step(&mut client).expect("drive the batch session");
 }

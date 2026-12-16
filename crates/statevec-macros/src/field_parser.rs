@@ -22,6 +22,8 @@ pub(crate) struct RecordArgs {
     pub version: u16,
     pub unique_keys: Vec<ParsedUniqueKey>,
     pub canonical_indexes: Vec<ParsedCanonicalIndex>,
+    /// The bound index name of `schedule(index = "...")`.
+    pub schedule: Option<LitStr>,
 }
 
 pub(crate) fn parse_record_args(args_ts: proc_macro2::TokenStream) -> syn::Result<RecordArgs> {
@@ -30,6 +32,7 @@ pub(crate) fn parse_record_args(args_ts: proc_macro2::TokenStream) -> syn::Resul
     let mut schema_module_version: Option<u16> = None;
     let mut unique_keys: Vec<ParsedUniqueKey> = Vec::new();
     let mut canonical_indexes: Vec<ParsedCanonicalIndex> = Vec::new();
+    let mut schedule: Option<LitStr> = None;
 
     let parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("kind") {
@@ -133,6 +136,22 @@ pub(crate) fn parse_record_args(args_ts: proc_macro2::TokenStream) -> syn::Resul
             return Ok(());
         }
 
+        if meta.path.is_ident("schedule") {
+            if schedule.is_some() {
+                return Err(meta.error("a record supports at most one schedule(...) binding"));
+            }
+            let mut index: Option<LitStr> = None;
+            meta.parse_nested_meta(|nested| {
+                if nested.path.is_ident("index") {
+                    index = Some(nested.value()?.parse()?);
+                    return Ok(());
+                }
+                Err(syn::Error::new(nested.path.span(), "unsupported schedule(...) option"))
+            })?;
+            schedule = Some(index.ok_or_else(|| meta.error("schedule(...) requires index = \"...\""))?);
+            return Ok(());
+        }
+
         Err(meta.error("unsupported #[record(...)] argument"))
     });
 
@@ -144,6 +163,7 @@ pub(crate) fn parse_record_args(args_ts: proc_macro2::TokenStream) -> syn::Resul
         version: schema_module_version.unwrap_or(1),
         unique_keys,
         canonical_indexes,
+        schedule,
     };
 
     if args.record_len == 0 {
@@ -720,9 +740,8 @@ fn repeated_element_type(ty: &Type) -> syn::Result<&Type> {
     Ok(element_ty)
 }
 
-#[cfg(test)]
-#[path = "field_parser/ut_field_parser.rs"]
-mod ut_field_parser;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/macros/field_parser_tests.rs"));
 
 #[derive(Clone, Copy)]
 pub(crate) enum PayloadKind {

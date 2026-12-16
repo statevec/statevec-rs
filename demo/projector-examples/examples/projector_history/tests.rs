@@ -38,13 +38,55 @@ fn open(path: &Path, file: bool) -> HistoryStore {
         file.then(|| path.with_extension("offset")).as_deref(),
         &"ab".repeat(32),
         "history",
+        store::Records::Stored,
     )
     .unwrap()
+}
+fn open_lent(path: &Path, file: bool) -> HistoryStore {
+    lent(path, file).unwrap()
+}
+fn lent(path: &Path, file: bool) -> Result<HistoryStore, store::Error> {
+    HistoryStore::open(
+        path,
+        file.then(|| path.with_extension("offset")).as_deref(),
+        &"ab".repeat(32),
+        "history",
+        store::Records::Lent,
+    )
+}
+/// The table names and the namespace version.
+fn layout(store: &HistoryStore) -> (Vec<String>, u32) {
+    let tables = store
+        .database
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let version = store
+        .database
+        .query_row("SELECT version FROM namespace", [], |r| r.get(0))
+        .unwrap();
+    (tables, version)
+}
+fn lent_tables() -> Vec<String> {
+    ["consumer", "entries", "events", "namespace"].map(String::from).to_vec()
 }
 fn events(store: &HistoryStore) -> Vec<Vec<u8>> {
     store
         .database
         .prepare("SELECT payload FROM events ORDER BY raft_index,tx_ordinal,event_ordinal")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+fn bodies(store: &HistoryStore) -> Vec<Vec<u8>> {
+    store
+        .database
+        .prepare("SELECT body FROM entries ORDER BY raft_index")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -112,6 +154,7 @@ fn reopening_an_older_business_backup_refuses_the_newer_file_offset() {
         Some(&path.with_extension("offset")),
         &"ab".repeat(32),
         "history",
+        store::Records::Stored,
     ) {
         Err(error) => error,
         Ok(_) => panic!("offset P must not authorize recovery from a business backup below P"),
@@ -187,7 +230,7 @@ fn database_preserves_full_u64_positions_and_refuses_other_namespaces() {
     assert_eq!(reopened.model_index().unwrap(), u64::MAX);
     drop(reopened);
     assert!(matches!(
-        HistoryStore::open(&path, None, &"ab".repeat(32), "other"),
+        HistoryStore::open(&path, None, &"ab".repeat(32), "other", store::Records::Stored),
         Err(store::Error::Namespace)
     ));
     assert_eq!(open(&path, false).load().unwrap(), Some(value.offset()));
@@ -223,7 +266,7 @@ fn process_crash_recovers_the_actual_database_and_next_business_result(cut: Cut)
             .database
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
-        HistoryStore::stage_effects(&tx, &second).unwrap();
+        HistoryStore::stage_effects(&tx, &second, true).unwrap();
         if !file {
             HistoryStore::stage_offset(&tx, &second.offset()).unwrap();
         }
@@ -279,4 +322,150 @@ fn process_crash_recovers_the_actual_database_and_next_business_result(cut: Cut)
         [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]
     );
     assert_eq!(record(&restored), b"c");
+}
+
+#[test_case(false; "atomic_db_offset")]
+#[test_case(true; "default_file_after_effects")]
+fn a_lent_store_keeps_no_records_and_checks_changes_against_the_installed_state(file: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite");
+    let mut store = open_lent(&path, file);
+    assert_eq!(layout(&store), (lent_tables(), 2));
+    // An empty store starts from the first entry with no records.
+    store.commit_entry(&entry(1, None, b"a")).unwrap();
+    store.commit_entry(&entry(2, Some(b"a"), b"b")).unwrap();
+    assert_eq!(store.lent_record(1, 7), Some(&b"b"[..]));
+    drop(store);
+
+    let mut store = open_lent(&path, file);
+    assert_eq!(store.load().unwrap(), Some(entry(2, None, b"").offset()));
+    assert_eq!(store.lent_record(1, 7), None, "a reopened store holds no record until the host lends them");
+    store.install(1, 7, 2, b"b").unwrap();
+    assert!(matches!(store.install(1, 7, 2, b"b"), Err(store::Error::Conflict)));
+    assert!(matches!(store.commit_entry(&entry(3, Some(b"a"), b"c")), Err(store::Error::ModelMismatch)));
+    assert_eq!(events(&store), [b"a".to_vec(), b"b".to_vec()], "a refused change writes nothing");
+    assert_eq!(store.load().unwrap().unwrap().raft_index, 2);
+    assert_eq!(store.lent_record(1, 7), Some(&b"b"[..]));
+    // Each change is checked after the earlier ones of its entry.
+    let mut third = entry(3, Some(b"b"), b"c");
+    third
+        .changes
+        .push(store::Change { kind: 1, sys_id: 8, revision: 3, before: None, after: Some(b"x".to_vec()) });
+    third
+        .changes
+        .push(store::Change { kind: 1, sys_id: 8, revision: 3, before: Some(b"x".to_vec()), after: None });
+    store.commit_entry(&third).unwrap();
+    assert_eq!((store.lent_record(1, 7), store.lent_record(1, 8)), (Some(&b"c"[..]), None));
+    assert_eq!(store.load().unwrap().unwrap().raft_index, 3);
+    assert_eq!(layout(&store), (lent_tables(), 2));
+}
+
+#[test_case(false; "atomic_db_offset")]
+#[test_case(true; "default_file_after_effects")]
+fn an_entry_kept_above_the_lent_state_still_updates_the_records(file: bool) {
+    // File mode keeps effects above the saved offset after a crash; the host
+    // lends the state at the offset and delivers that entry again.
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite");
+    let mut store = open_lent(&path, file);
+    store.commit_entry(&entry(1, None, b"a")).unwrap();
+    store.commit_entry(&entry(2, Some(b"a"), b"b")).unwrap();
+    drop(store);
+    let mut store = open_lent(&path, file);
+    store.install(1, 7, 1, b"a").unwrap();
+    store.commit_entry(&entry(2, Some(b"a"), b"b")).unwrap();
+    assert_eq!(store.lent_record(1, 7), Some(&b"b"[..]));
+    store.commit_entry(&entry(3, Some(b"b"), b"c")).unwrap();
+    assert_eq!(events(&store), [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+}
+
+#[test]
+fn a_lent_open_drops_the_records_of_a_stored_store_which_then_refuses_it() {
+    use statevec_projector_api::plugin::{ProjectorError, ProjectorIoStage};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite");
+    let mut store = open(&path, false);
+    store.commit_entry(&entry(1, None, b"a")).unwrap();
+    store.commit_entry(&entry(2, Some(b"a"), b"b")).unwrap();
+    let (mut tables, version) = layout(&store);
+    assert_eq!(version, 1);
+    tables.retain(|name| name != "records");
+    assert_eq!(tables, lent_tables());
+    drop(store);
+
+    let mut store = open_lent(&path, false);
+    assert_eq!(layout(&store), (lent_tables(), 2));
+    assert_eq!(store.load().unwrap().unwrap().raft_index, 2);
+    assert_eq!(events(&store), [b"a".to_vec(), b"b".to_vec()]);
+    drop(store);
+    for _ in 0..2 {
+        let refused = match HistoryStore::open(&path, None, &"ab".repeat(32), "history", store::Records::Stored) {
+            Err(error) => error,
+            Ok(_) => panic!("a stored open must not read a store without its records"),
+        };
+        assert!(matches!(refused.failure(ProjectorIoStage::StoreOpen), ProjectorError::Application { code: 1005 }));
+    }
+    assert_eq!(layout(&open_lent(&path, false)), (lent_tables(), 2));
+    assert!(lent(&path, false).is_ok());
+}
+
+// A lent open checks the saved offset before it changes anything. Here the
+// offset file runs one entry ahead of the stored store: the refused open
+// leaves its table, bodies and version, and the stored open still works.
+#[test]
+fn a_refused_lent_open_leaves_the_stored_store_as_it_was() {
+    use statevec_projector_api::plugin::{ProjectorError, ProjectorIoStage};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite");
+    let mut store = open(&path, true);
+    store.commit_entry(&entry(1, None, b"a")).unwrap();
+    store.commit_entry(&entry(2, Some(b"a"), b"b")).unwrap();
+    let before = (layout(&store), bodies(&store));
+    drop(store);
+    let ahead = root.path().join("ahead.offset");
+    std::fs::copy(path.with_extension("offset"), &ahead).unwrap();
+    statevec_projector_api::FileOffsetStore::open(&ahead, &"ab".repeat(32), "history")
+        .unwrap()
+        .persist_offset(&entry(3, Some(b"b"), b"c").offset())
+        .unwrap();
+    for _ in 0..2 {
+        let refused = match HistoryStore::open(&path, Some(&ahead), &"ab".repeat(32), "history", store::Records::Lent) {
+            Err(error) => error,
+            Ok(_) => panic!("an offset without its entry must not open"),
+        };
+        assert!(matches!(refused.failure(ProjectorIoStage::StoreOpen), ProjectorError::Application { code: 1006 }));
+    }
+    let mut store = open(&path, true);
+    assert_eq!((layout(&store), bodies(&store)), before);
+    assert_eq!(record(&store), b"b");
+    assert_eq!(store.load().unwrap().unwrap().raft_index, 2);
+    store.commit_entry(&entry(3, Some(b"b"), b"c")).unwrap();
+}
+
+// A lent store keeps no record image: each kept entry is the digest of its
+// body. An upgrade turns the stored bodies into the same digests, so either
+// store still accepts an exact replay and refuses a different entry.
+#[test_case(false; "lent_from_empty")]
+#[test_case(true; "upgraded_from_stored")]
+fn a_lent_store_keeps_each_entry_as_a_digest_that_detects_a_replay(upgraded: bool) {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("history.sqlite");
+    let first = entry(1, None, b"image-one");
+    let body = serde_json::to_vec(&first).unwrap();
+    let mut store = if upgraded { open(&path, false) } else { open_lent(&path, false) };
+    store.commit_entry(&first).unwrap();
+    if upgraded {
+        assert_eq!(bodies(&store), [body.clone()]);
+    }
+    drop(store);
+    // Each lent open starts with no records in memory, as before the state
+    // at a saved offset is installed.
+    let mut store = open_lent(&path, false);
+    assert_eq!(bodies(&store), [Sha256::digest(&body).to_vec()]);
+    store.commit_entry(&first).unwrap();
+    assert_eq!(events(&store), [b"image-one".to_vec()], "an exact replay writes nothing");
+    drop(store);
+    let other = open_lent(&path, false).commit_entry(&entry(1, None, b"image-other"));
+    assert!(matches!(other, Err(store::Error::Conflict)), "{other:?}");
 }

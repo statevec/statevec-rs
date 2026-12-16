@@ -8,11 +8,13 @@ impl BatchClient {
             maximum_frame_bytes,
             operation_millis,
             context,
+            previous_applied_index,
             ..
         } = &self.state
         else {
             return None;
         };
+        let position = statevec_ingress_api::stream_batch::StreamPosition { floor: *previous_applied_index };
         let Some(BatchSlot::Pending {
             handle,
             batch,
@@ -69,8 +71,14 @@ impl BatchClient {
         };
         let deadline = self.cap_handover_deadline(deadline);
         let encode =
-            if submit { ingress_api::stream_batch::encode_submit } else { ingress_api::stream_batch::encode_reconcile };
-        let encoded = encode(&request_context, batch, *maximum_frame_bytes as usize, usize::from(statevec_frame::release::BATCH_COMMAND_CEILING));
+            if submit { statevec_ingress_api::stream_batch::encode_submit } else { statevec_ingress_api::stream_batch::encode_reconcile };
+        let encoded = encode(
+            &request_context,
+            position,
+            batch,
+            *maximum_frame_bytes as usize,
+            usize::from(statevec_frame::release::BATCH_COMMAND_CEILING),
+        );
         let (wire_tags, bytes) = match encoded.and_then(|bytes| Ok((crate::encoded_wire_tags(&bytes)?, bytes))) {
             Ok(sent) => sent,
             Err(source) => {
@@ -212,7 +220,7 @@ impl BatchClient {
         }
         let (maximum, commands) = (*maximum_frame_bytes as usize, usize::from(statevec_frame::release::BATCH_COMMAND_CEILING));
         let decoded = match event {
-            ClientEvent::Read { result: Ok(bytes), .. } => ingress_api::stream_batch::decode_reply(&bytes, maximum, commands),
+            ClientEvent::Read { result: Ok(bytes), .. } => statevec_ingress_api::stream_batch::decode_reply(&bytes, maximum, commands),
             ClientEvent::VerifiedRead { frame, .. } => frame.decode_reply(maximum, commands),
             event => return ClientResult::DriveRejected { event, cause: ClientError::InvalidEvent },
         };
@@ -220,7 +228,7 @@ impl BatchClient {
             Ok(reply) => reply,
             Err(source) => {
                 let refusal = source.ingress_refusal();
-                if refusal.is_some() || matches!(source, ingress_api::stream_batch::FrameError::UnrecognizedDisposition { .. }) {
+                if refusal.is_some() || matches!(source, statevec_ingress_api::stream_batch::FrameError::UnrecognizedDisposition { .. }) {
                     let Some(BatchSlot::Pending { handle, attempt, .. }) = slot else {
                         return self.batch_effect();
                     };
@@ -232,7 +240,7 @@ impl BatchClient {
                     };
                     let matches_exchange = exchange.is_some_and(|(socket, id, wire_tags)| {
                         socket == operation_id && match &source {
-                            ingress_api::stream_batch::FrameError::UnrecognizedDisposition {
+                            statevec_ingress_api::stream_batch::FrameError::UnrecognizedDisposition {
                                 session_incarnation, request_id, ..
                             } => *session_incarnation == handle.context.session_incarnation && *request_id == id,
                             _ => refusal.is_some_and(|refusal| crate::matches_refusal(id, wire_tags, refusal, *first_unanswered)),
@@ -325,7 +333,7 @@ impl BatchClient {
 
     fn reduce_batch_reply(
         &mut self,
-        reply: ingress_api::stream_batch::Reply,
+        reply: statevec_ingress_api::stream_batch::Reply,
         query: bool,
         current_exchange: bool,
         now: MonotonicMillis,
@@ -334,13 +342,23 @@ impl BatchClient {
         if query {
             self.consume_batch_query();
         }
-        let ClientState::Batch { slot, endpoints, unavailable_replies, unavailable_reply_limit, .. } = &mut self.state;
+        let ClientState::Batch { slot, endpoints, unavailable_replies, unavailable_reply_limit, previous_applied_index, .. } =
+            &mut self.state;
         let next_unavailable = (*unavailable_replies + 1).min(*unavailable_reply_limit);
         let unavailable_limit = *unavailable_reply_limit;
-        let Some(BatchSlot::Pending { handle, committed, attempt, delivery, last_handover_term, handover, .. }) = slot else {
+        let Some(BatchSlot::Pending { handle, batch, committed, attempt, delivery, last_handover_term, handover, .. }) = slot else {
             return;
         };
         let handle = *handle;
+        if query && current_exchange && committed.is_none()
+            && matches!(disposition, ReplyDisposition::Conflict | ReplyDisposition::ProcessedResultUnavailable { .. })
+            && statevec_frame::command::has_recovery_marker_kind(&batch.commands()[0].payload_bytes)
+            && let Some(observed) = reply.observation
+            && observed.unavailable_reason().is_none() && observed.applied_index() >= *previous_applied_index {
+            let proof = crate::MarkerDisplacement::observed(handle, *previous_applied_index, observed.applied_index());
+            self.suspend_batch(ClientError::MarkerDisplaced { proof });
+            return;
+        }
         // The retained Submit can still prove commitment/exact application,
         // but late weak replies are not responses to a newer exchange.
         let incoming_committed = match &disposition {
@@ -361,13 +379,22 @@ impl BatchClient {
                 return;
             }
         }
-        // First-send non-admission requires the sole exchange, no earlier
-        // qualified admission/pending reply and no confirmed committed history.
+        // Non-admission requires the sole exchange (every earlier copy was
+        // explicitly refused), no earlier qualified admission/pending reply
+        // and no confirmed committed history.
         let first_reply = current_exchange
             && !query
             && matches!((delivery, &*attempt), (SubmitDelivery::Sole { operation_id, request_id, .. }, BatchAttempt::Awaiting { operation_id: sent, .. })
                 if operation_id == sent && *request_id == reply.binding.context.request_id)
             && committed.is_none();
+        // The sole Submit this reply answers; scheduling the next observation
+        // below replaces the attempt.
+        let sole = match &*attempt {
+            BatchAttempt::Awaiting { operation_id, .. } if first_reply => {
+                Some((*operation_id, reply.binding.context.request_id))
+            }
+            _ => None,
+        };
         // Only ending the current exchange arms a new observation interval.
         // A late Submit reply cannot replace an outstanding query or refresh it.
         // The named successor now holds a live route for this Submit. Keep
@@ -382,7 +409,7 @@ impl BatchClient {
             self.schedule_batch_observation(now);
         }
         let ClientState::Batch { slot, endpoints: endpoints_for_hint, previous_applied_index, .. } = &mut self.state;
-        let Some(BatchSlot::Pending { committed, compatibility_exchange, attempt, notice, last_handover_term, handover, probe_budget, .. }) = slot else { return };
+        let Some(BatchSlot::Pending { committed, compatibility_exchange, attempt, notice, last_handover_term, handover, probe_budget, delivery, .. }) = slot else { return };
         let newly_admitted = matches!(&disposition, ReplyDisposition::IngressAdmitted(_));
         let routing_count = match disposition {
             ReplyDisposition::IngressAdmitted(entry) | ReplyDisposition::PendingKnown(entry) => {
@@ -447,6 +474,12 @@ impl BatchClient {
                 }
                 match reason {
                     BatchSubmitRefusal::NotReady | BatchSubmitRefusal::Busy => {
+                        // An explicit refusal of the sole copy: that attempt
+                        // was never admitted, so the next copy starts a new
+                        // sole exchange and can still prove non-admission.
+                        if let Some((operation_id, request_id)) = sole {
+                            delivery.refused(operation_id, request_id);
+                        }
                         current_exchange.then_some(next_unavailable)
                     }
                     BatchSubmitRefusal::InternalFailure | BatchSubmitRefusal::ShuttingDown if query => {
@@ -471,6 +504,7 @@ impl BatchClient {
                         Some(unavailable_limit)
                     }
                     BatchSubmitRefusal::TooLarge
+                    | BatchSubmitRefusal::StreamOutOfRange
                     | BatchSubmitRefusal::InvalidInput
                     | BatchSubmitRefusal::Unauthorized
                     | BatchSubmitRefusal::ShuttingDown
@@ -503,6 +537,8 @@ impl BatchClient {
                 } else {
                     if query && current_exchange {
                         *compatibility_exchange = BatchNextExchange::Submit;
+                        // Once discovery has spent a visit for this batch, as
+                        // for a confirmed successor's Reconcile, submit at once.
                         if *probe_budget < ROUTE_PROBE_LIMIT {
                             *attempt = BatchAttempt::Eligible { at: now };
                         }

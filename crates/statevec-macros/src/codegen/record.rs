@@ -190,6 +190,45 @@ pub(crate) fn expand_record(
         }
     }
 
+    // The schedule binding names one declared index of exactly one u64 field.
+    // The registry repeats these checks for definitions built by hand or from IDL.
+    let schedule_index = match &record_args.schedule {
+        None => None,
+        Some(index_name) => {
+            let Some(index) = record_args
+                .canonical_indexes
+                .iter()
+                .find(|index| index.name == index_name.value())
+            else {
+                return Err(syn::Error::new(
+                    index_name.span(),
+                    format!("schedule index '{}' is not a declared index(...)", index_name.value()),
+                ));
+            };
+            let [field_ident] = index.fields.as_slice() else {
+                return Err(syn::Error::new(
+                    index_name.span(),
+                    format!(
+                        "schedule index '{}' must have exactly one field; it has {}",
+                        index.name,
+                        index.fields.len()
+                    ),
+                ));
+            };
+            let found = parsed_fields
+                .iter()
+                .find(|f| f.ident == *field_ident)
+                .expect("index fields were checked above");
+            if !matches!(found.ty_kind, ParsedTypeKind::U64) {
+                return Err(syn::Error::new(
+                    field_ident.span(),
+                    format!("schedule index field '{field_ident}' must be a u64 deadline in milliseconds"),
+                ));
+            }
+            Some(index.id)
+        }
+    };
+
     let mut clean_input = input.clone();
     if let Data::Struct(DataStruct { fields: Fields::Named(ref mut fields_named), .. }) = clean_input.data {
         for field in fields_named.named.iter_mut() {
@@ -372,25 +411,38 @@ pub(crate) fn expand_record(
             });
         }
 
-        index_encode_fns.push(quote! {
-            #[inline]
-            fn #encode_fn(data: &[u8]) -> ::statevec::__private::model::KeyBytes {
-                let acc = #access_name::new(data);
-                let mut __uk = ::statevec::__private::model::KeyBuilder::new();
-                #( #index_pushes )*
-                __uk.finish()
-            }
-        });
+        // A schedule index has no native encoder: the engine builds its keys
+        // from the fields with the standard encoding, as after an IDL import.
+        let encode = if schedule_index == Some(index_id) {
+            quote! { ::core::option::Option::None }
+        } else {
+            index_encode_fns.push(quote! {
+                #[inline]
+                fn #encode_fn(data: &[u8]) -> ::statevec::__private::model::KeyBytes {
+                    let acc = #access_name::new(data);
+                    let mut __uk = ::statevec::__private::model::KeyBuilder::new();
+                    #( #index_pushes )*
+                    __uk.finish()
+                }
+            });
+            quote! { ::core::option::Option::Some(#name::#encode_fn) }
+        };
 
         canonical_index_defs.push(quote! {
             ::statevec::__private::model::CanonicalIndexDefinition {
                 id: #index_id,
                 name: #index_name,
-                encode: ::core::option::Option::Some(#name::#encode_fn),
+                encode: #encode,
                 fields: &[#( #index_field_strs, )*],
             }
         });
     }
+    let schedule_def = match schedule_index {
+        Some(index_id) => quote! {
+            ::core::option::Option::Some(::statevec::__private::model::ScheduleDefinition { index_id: #index_id })
+        },
+        None => quote! { ::core::option::Option::None },
+    };
 
     let kind = record_args.kind;
     let record_len = record_args.record_len;
@@ -526,6 +578,7 @@ pub(crate) fn expand_record(
             reserved_fields: &[
                 #( #reserved_field_defs, )*
             ],
+            schedule: #schedule_def,
         };
 
         impl ::statevec::__private::model::RecordSchema for #name {

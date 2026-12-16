@@ -1,0 +1,5 @@
+error[E0594]: cannot assign to value, as it is a captured variable in a `Fn` closure
+ --> tests/sv_debug/fail/assigns_a_local.rs:5:27
+  |
+5 |     sv_debug!(tx, "{}", { n += 1; n });
+  |                           ^^^^^^ cannot assign

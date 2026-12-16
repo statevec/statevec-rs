@@ -1,0 +1,5 @@
+error: schedule index field 'due_at_s' must be a u64 deadline in milliseconds
+ --> tests/compile_fail/schedule/schedule_not_u64.rs:3:75
+  |
+3 | #[record(kind = 1, record_len = 64, index(id = 0, name = "due", fields = [due_at_s]), schedule(index = "due"))]
+  |                                                                           ^^^^^^^^

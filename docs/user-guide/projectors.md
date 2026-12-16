@@ -7,7 +7,9 @@ StateVec libraries.
 
 The [glossary](../glossary.md) defines the data and control terms used below.
 
-Import the traits from `statevec_projector_api::plugin`. Implement
+Import the business callbacks, delivery and acknowledgement types with
+`use statevec_projector_api::prelude::*;`. Name additional types such as
+`plugin::DeliveryLimits` where they are used. Implement
 `ProjectorModule` (`SUPPORTED_HISTORY_MODES`, `decoder_idl`, `configure`),
 `ConfiguredProjector::prepare`, and `PreparedProjector` (`start_request`,
 `delivery_limits`, built with `DeliveryLimits::new`, and `run`). Export with
@@ -17,10 +19,6 @@ thread. Its source, control and scoped services remain borrowed until actual joi
 complete. Attachment, process startup and
 durable history recovery stay with the native host.
 
-The separate `native` namespace contains owned-entry/receiver/control traits for
-runtime integration. It is not a second step of the plugin API. Raw C tables
-live in `statevec_projector_api::plugin::ffi`.
-
 Every plugin exports its own bounded decoder IDL, including the default Exact
 mode. Return immutable bytes generated from the schema the plugin was built
 against, for example by retaining `registry().to_idl_json()` in a `OnceLock`.
@@ -28,14 +26,11 @@ The host validates this IDL before configure; it never labels a plugin with the
 genesis Core's schema. Inspection reports `schema_binding.mode` and
 `schema_binding.decoder_identity`.
 
-Native attachments also bind one fixed decoder. The host checks the whole frame's
-actual source and target schemas before lending it to a native receiver or plugin;
-latest-state delivery checks the frozen state's schema. A mismatch stops the
-hosting learner without advancing its durable projector offset, not the voters.
-`native::AppliedTx::source_schema_identity()` exposes the actual before-image
-schema; `output().schema_identity` remains the target schema. Implementors must
-provide the new required accessor: this is a paired Rust source API change, not
-a default assumption that the two schemas are equal.
+The host checks the source and target schemas for entries and the frozen
+schema for latest-state delivery. A mismatch stops the hosting learner and
+preserves its durable offset. Before images use the source schema and after
+images use the target schema.
+
 `SchemaCompatibility::Exact` requires matching portable identities.
 An explicit `ProjectorModule::SCHEMA_COMPATIBILITY = SchemaCompatibility::Additive`
 permits additive evolution: existing fields, keys, commands, events and enum
@@ -61,8 +56,8 @@ otherwise plan an explicit read-model rebuild/migration with a compatible decode
 Do not reset P or change the projector ID to imply that missing history was consumed.
 
 The host looks up `statevec_projector_api::plugin::ffi::PROJECTOR_ENTRY_SYMBOL`
-and reads the binary ABI major from the table header. The RC1 authoring API
-targets Rust 1.91.
+and reads the binary ABI major from the table header. The RC2 SDK declares
+Rust 1.91 as its minimum and pins Rust 1.92 for workspace builds.
 
 At the raw C boundary, Additive (`0x100`) belongs only in the plugin's
 `provided_caps`. It is a decoder declaration, not a host interface to request
@@ -168,16 +163,17 @@ empty barrier. Custom stores must preserve the entire integer range.
 The SDK codec uses bounded UTF-8 properties, not JSON:
 
 ```text
-format=statevec.consume-offset
-version=1
+format_type=statevec.consume-offset
+format_version=1
 cluster_id=abababababababababababababababababababababababababababababababab
 projector_id=trading-history
 raft_term=7
 raft_index=42
 ```
 
-Each line, including the last, ends with LF. The `format` and `version` lines
-come first, in that order. A missing or incorrect format returns
+Each line, including the last, ends with LF. The `format_type` and
+`format_version` lines come first, in that order. A file written before the
+rename (`format=` and `version=` lines) returns `RenamedEnvelope`. A missing or incorrect format returns
 `FormatUnsupported`. A missing or malformed version returns `PropertySyntax`
 at line 2. A valid version number other than 1 returns `VersionUnsupported`.
 The following four fields may be read in any order, once each. The reader splits at
@@ -225,12 +221,13 @@ offset for unrelated history: the four fields deliberately omit a content hash.
 The safe Rust API exposes `RaftEntryDelivery`, `RaftEntryToken` and
 `SnapshotReader` under `statevec_projector_api::plugin`. Configured `HistoryMode` selects
 `Continuous` or `LatestState`; `SupportedHistoryModes::Both` advertises both
-capabilities but does not run both modes together. Native-only `ReplayOnly`
-remains separate in `native::AttachmentRecovery`.
+capabilities but does not run both modes together. Each configured attachment selects one mode.
 
 `EngineCheckpointPolicy::min_capture_residence_ms` is the engine's delay after
 adopting a selected checkpoint before successor capture, not an application
-publication interval. Native configuration keeps its existing spelling.
+publication interval. A leader whose selected checkpoint predates its own
+admission replaces it without that delay, since no member can install it.
+Native configuration keeps its existing spelling.
 `ProjectorStatus::Active { engine_checkpoint_blocked_at, .. }` observes a verified engine candidate
 waiting for durable coverage; it grants no selection authority.
 
@@ -306,7 +303,8 @@ poll. Compare `position()` with your own model before combining the two.
   `MAX_ENGINE_QUERY_RECORD_BYTES` of records), or `EngineUnavailable`;
 - from the node, before any lookup: `OwnerFatal`, `OwnerDraining`,
   `RecoveryPending` (initial replay is not finished), `ProjectorRebuilding`
-  (this projector's latest-state rebuild is not yet acknowledged), or
+  (this projector's latest-state rebuild, or the state at its offset, is not
+  yet acknowledged), or
   `NotYetVisible` (no entry applied yet). `Unsupported`, `SnapshotInstalling`
   and `Busy` are the node's own checks, which an attached projector with a
   correct host does not meet.
@@ -320,7 +318,9 @@ beyond the bound is `OwnerQueueFull`. A query waiting for an answer does not hol
 back delivery: the node still answers it while this projector has not consumed
 its delivered entries.
 
-For latest-state initialization, the first source delivery is a `SnapshotReader`.
+For latest-state initialization, and for the
+[state at a continuous Projector's offset](#restore-current-state-at-your-offset),
+the first source delivery is a `SnapshotReader`.
 `info()` gives the exact frozen baseline and live-record count. `next_record()`
 lends one record, returns `Progress` for a bounded scan quantum, or returns `End`
 only after the real complete scan. Neither an error nor `Stop` is EOF. Borrowed
@@ -330,6 +330,84 @@ Install the complete in-memory model before `control.offer_snapshot_confirmation
 Accepted permits ordered delivery from S+1. No offset file or database is read
 or written by this path. Dropping an unfinished snapshot reader cannot grant readiness;
 an explicit model/read/service failure retains precedence over abandonment.
+
+## Restore current state at your offset
+
+On a restart from its saved offset P, a continuous-history Projector normally
+receives the entries after the engine's checkpoint, and drops those up to P.
+It must therefore already hold every current record at P, typically as a copy
+in its own store. A Projector that keeps only what it derives from history,
+such as candles, rolling windows or an event log, can instead ask for the
+engine's state at P once per restart, and keep no record copy.
+
+**Opt in.** Set `ProjectorModule::USES_CONTINUOUS_STATE`. The exporter then
+requires `CONTINUOUS_STATE_CAPABILITY`, so only a host that offers it loads
+the package; an older host refuses it at load, before configure. This pins
+only the learner that hosts the Projector to such a host, never the voters.
+
+**Ask in `start_request`.**
+
+- With no saved offset, return `StartRequest::Continuous { offset: None }`.
+  The Projector starts from the first entry and builds its records from the
+  entries, like any continuous-history Projector.
+- With a saved offset P, return `StartRequest::ContinuousWithState { offset: P }`.
+  The start instruction is then `StartInstruction::ContinuousState { target: P }`.
+
+The SDK binds the start to this request. A start instruction that does not
+answer it, such as entries for a state request or the state at another
+index, refuses the start with `BindingMismatch` before `run`.
+
+**Read the state, then confirm it.**
+
+- The first delivery is a `Delivery::Snapshot`. Compare its `info().position`
+  with your saved offset, at least its term and index, and also
+  `position.frontier` if you keep the applied tx seq and chain hash. Stop on
+  any difference.
+- Read with `next_record()` until `End`, as for a latest-state rebuild, and
+  install every record in your model.
+- `finish()` then yields a `SnapshotToken`. Offer it with
+  `control.offer_snapshot_confirmation`, and retain it in a
+  `PendingSnapshotConfirmation` through queue pressure and lost replies.
+
+Until the host accepts the confirmation, the Projector is not serving:
+
+- `report_durable_offset` is rejected with `RebuildNotComplete`;
+- engine queries refuse with `RecoveryPending` or `ProjectorRebuilding`;
+- no engine checkpoint is selected on this learner.
+
+A stop, an abandoned reader, a failed read or a wrong token confirms
+nothing, and the next start asks again from the same P.
+
+Confirmation is idempotent. For the rest of the attachment, offering the
+token for the confirmed state again returns Accepted and changes nothing.
+This holds after later offsets were accepted, and when no entry has followed
+P. A token from another attachment or history mode is rejected.
+
+**Entries follow from P + 1.** No entry at or below P arrives; treat one as an
+error. Report durable offsets for the entries after P as any
+continuous-history Projector does.
+
+**Persist at P without a report.** After the confirmation you may write your
+own store at P, for example to rewrite an older store format, or to save work
+that completed with no new entry. Report no offset for it: the durable offset
+is already P, and the first entry token arrives with P + 1.
+
+**The read holds up the learner.** A restart has two phases before the
+confirmation:
+
+1. Replaying: the engine applies the entries from its checkpoint up to P,
+   with no Projector output.
+2. Reading: apply stops at P while the Projector reads the state. It resumes
+   at P + 1 after the confirmation.
+
+While the learner is still replaying to the commit it knew when it opened,
+it handles no leader message in either phase. This is the case whenever P is
+below that commit. A slow read then delays this learner's replication as
+well, and under the default WAL cleanup the voters keep the history it has
+not matched. Read the state promptly, without waiting on external I/O for
+each record. Operators see the phase, the records read and the time in each
+phase with `sv-admin query-observations --group projector`, and also with
+`query-wal-retention` once the replay to that commit is finished.
 
 ## Export a configured continuous-history worker
 
@@ -341,6 +419,24 @@ owns configure/prepare/start, failure observation, explicit stop, actual worker
 and scoped-service joins, and explicit destruction. A failed thread spawn leaves
 the prepared value with its caller; a successful spawn transfers it once.
 
+The table also declares the package's name and revision, which a running
+learner reports in its `projector` observation's `package` row. By default
+they are your crate's Cargo `name` and `version`. Give either explicitly, for
+example to add the source revision:
+
+```rust,ignore
+statevec_projector_api::export_projector_plugin!(Module, revision = "0.1.0+bf8eda8");
+statevec_projector_api::export_projector_plugin!(Module, name = "market-data", revision = "0.1.0+bf8eda8");
+```
+
+A name is at most 128 bytes and a revision at most 4096, with no NUL; a longer
+label fails the build. The labels are for operators: the artifact digest still
+identifies the package.
+
+A package built with this SDK loads only on a host of `1.0.0-rc.2` or later,
+and that host refuses a package built before it: rebuild the Projector when
+you upgrade its learner, and change both in one restart.
+
 The [projector_delivery example](../../demo/projector-examples/examples/projector_delivery.rs)
 exports such a module as a cdylib using only public
 SDK crates, alongside a low-level transport conformance probe. Its temporary JSON
@@ -351,6 +447,37 @@ Your application must persist effects and the complete offset at its own durabil
 boundary before offering a checkpoint, and load that offset on restart. The
 node starts the configured Projector on its learner and waits for its worker
 to exit during shutdown.
+
+## Log from a Projector
+
+Log with the standard `log` macros. The SDK re-exports the crate, so a
+Projector needs no dependency of its own:
+
+```rust,ignore
+use statevec_projector_api::log;
+
+log::warn!("sink write failed at offset {offset}, attempt {attempt}");
+log::debug!("upsert account {id}");
+```
+
+Lines from `configure`, `prepare`, `run`, your own threads and your
+dependencies reach the learner's Projector log, `projector.log` in the
+node's `projector_log.dir`, with the package's declared name. The node's
+`projector_log.level` decides what is written; a record above it is never
+formatted, even if your code raises `log::set_max_level`. A message is cut
+at 4 KiB. Keep per-entry lines at `debug`: at `info` they fill the log at
+the learner's apply rate and rotate rarer warnings away.
+
+- **No logger of your own.** The SDK installs the Projector's logger before
+  any of your code runs. Do not install another: its `set_logger` fails and
+  has no effect. A call that panics on that failure, such as
+  `env_logger::init()`, fails `configure` and stops the node.
+- **Delivered again, logged again.** A line is written each time its code
+  runs. A learner that restarts delivers again from your durable offset, so
+  the lines for entries after it appear twice. Your durable offset, not the
+  log, says what was applied.
+- **Lossy.** Lines are queued without waiting; a full queue drops them and
+  counts the loss. Never make a decision from the log.
 
 ## When the sink fails
 
@@ -421,13 +548,108 @@ host validation and requires its reply; it does not write your offset. DB users
 may store the four fields directly in the transaction containing their effects.
 The file helper stores no business model and makes no cross-store atomicity claim.
 
+## Install and admit a Projector learner
+
+Use the bundle's `examples/profiles/projector-learner/learner.json` and the
+[Linux installation guide](linux-installation.md). Build the Projector
+`cdylib` for the learner's GNU/Linux target with the matching SDK. Install
+the `.so` at its configured path, readable by the service account, and give
+that account write access to the Projector's own database or offset directory.
+Projectors are attached by file and digest. The `sv-package pack` and
+`verify` commands apply to Core packages.
+
+Set `projector_plugin` in the learner's Node JSON. Keep `id` and
+`projector_id` stable for the same attachment. Fill in the absolute `path`
+and `config_path`, the native `target`, and `sha256` as `0x` followed by
+the 64 digits from `sha256sum` on the installed library. Use
+`recovery_mode: "continuous-history"` for the history example and leave
+`engine_query` false unless the plugin needs that interface. Give the learner
+its own routes and roots. Provision and bind the cluster's required Core
+packages in its Core store. Omit `initial_voters` and `stream_count` from a
+joining learner's configuration. The exported genesis supplies both.
+
+1. Install the complete routes including the new learner and verify the
+   loaded version on every running member. Set `VOTER_JSON` to an existing
+   voter's configuration and `GENESIS_RECORD` to a new file. Export on
+   that voter, with read access to its existing roots. Copy the resulting
+   file unchanged to the learner.
+
+   ```sh
+   (set -C; sv-node export-genesis "$VOTER_JSON" > "$GENESIS_RECORD")
+   ```
+
+   RC2's usage message omits `export-genesis` and `sv-node --help` exits
+   2 with an invocation failure. Run the command as shown.
+2. On the learner, set `GENESIS_RECORD` to the copied file and
+   `LEARNER_JSON` to its configured template. Inspect with that genesis
+   record, then start in a supervised session.
+
+   ```sh
+   sv-node inspect --deployment --genesis-record "$GENESIS_RECORD" "$LEARNER_JSON"
+   sv-node fresh --deployment --genesis-record "$GENESIS_RECORD" "$LEARNER_JSON"
+   ```
+
+   Without `--genesis-record`, `inspect` on the learner template fails
+   with `InitialVotersRequired`. Plain `fresh --deployment` is likewise
+   refused for a joining learner because it attempts to create a history.
+   Read the join request ID from the fresh output, `query-self-description`,
+   or `sv-node inspect --root "$LEARNER_JSON"` after the root is created.
+3. For a fresh continuous-history learner, stage its endpoint and run
+   [check-projector-join](administration.md#check-a-fresh-projector-before-admission)
+   from the leader. This verifies the required history and cleanup
+   prerequisites. After a pass, run the same-bundle Admin on the leader:
+
+   ```sh
+   sv-admin --admin-addr "$LEADER" add-member --peer-id "$LEARNER_ID" \
+     --cluster-identity "$CLUSTER_HEX" --expected-peer "$LEADER_ID" \
+     --target-admin "$LEARNER_ADMIN" --expected-join-request-id "$JOIN_ID" --intent "$JOIN_INTENT"
+   ```
+
+4. Keep that original intent for reconciliation. Confirm the learner in
+   `query-membership` and check the `projector` observations for startup and
+   durable progress. Use `existing` for subsequent starts on the same roots.
+
+## Rebuild a shadow Projector
+
+Use a separate learner, attachment and empty Projector store to rebuild a
+continuous-history read model beside the serving deployment.
+
+1. Choose a comparison watermark in the current history. Keep the complete
+   prefix from index 1 available on the voters. Use the endpoint and cleanup
+   precautions under [fresh Projector admission](administration.md#check-a-fresh-projector-before-admission).
+   If the prefix is gone, use the
+   [upstream replay procedure](linux-installation.md#rebuild-a-shadow-cluster-from-an-upstream-log)
+   for an independent history.
+2. Prepare a decoder compatible with every schema in that prefix. The Bank
+   rehearsal used an Exact binding. Install and admit a fresh learner using
+   the procedure above. Start from an empty store and observe that it begins
+   at index 1.
+3. At the watermark, wait for the learner's durable offset to cover the
+   intended applied index. Compare the rebuilt records and ordered events
+   with the independently expected values at the same frontier. For a small
+   known key set, inspect the members with `query-records` and confirm
+   their reported frontiers before comparing the rows.
+4. Keep readers on the existing read model until the shadow model passes
+   comparison. Keep the old model and its offset available during the switch.
+
 ## Durable history reference consumer
 
 Build the [history example](../../demo/projector-examples/examples/projector_history.rs)
 with `cargo build -p statevec-projector-examples --example projector_history`.
 Its decoder uses the [installed Bank schema](../../crates/statevec/examples/core_bank/schema.rs)
-with 128-byte Account records, command kind 1 for Deposit and kind 2 for Transfer.
+with 128-byte Account slots, command kind 1 for Deposit and kind 2 for Transfer.
+An Account has 104 data bytes after the 24-byte engine header.
 Use this Core with the [single-stream writer](cluster-client.md#run-the-bank-writer).
+Build the reference example from the full SDK tree. For a standalone
+`cdylib`, copy `projector_history.rs` and its `projector_history/` directory.
+Copy the matching Bank `schema.rs` beside `plugin.rs` and change its
+`#[path]` include to `"schema.rs"`. Add `statevec` and
+`statevec-projector-api` from the matching SDK, `serde` with `derive`,
+`serde_json`, `sha2`, `libc`, and `rusqlite` with `bundled` (0.41.1 in
+RC2). If keeping the reference tests, add `test-case` and `tempfile` as
+development dependencies. Follow the
+[application lockfile procedure](statevec-business-development/references/integration-and-testing.md#dependencies).
+
 Its configuration object accepts `database_path` and optional `offset_path` and
 `status_path`, with relative paths resolved against the configuration directory.
 With no offset_path it commits events, current record images and the four
@@ -455,6 +677,37 @@ an offset, not just read a visible value after an ambiguous I/O error. SQLite WA
 recovery and sync-error/crash combinations belong to the application's SQLite
 storage contract; the file helper's sync tests do not qualify those combinations.
 
+## Durable history from the state at its offset
+
+The [history state example](../../demo/projector-examples/examples/projector_history_state.rs)
+is the same consumer with the state option. Build it with
+`cargo build -p statevec-projector-examples --example projector_history_state`.
+It sets `ProjectorModule::USES_CONTINUOUS_STATE`, so only a host that offers
+`CONTINUOUS_STATE_CAPABILITY` loads it; an older host refuses it at load,
+before configure. Its configuration object is the same.
+
+Its store keeps no record images: it has no `records` table, the current
+records live in memory, and each kept entry is the SHA-256 digest of its body,
+which still tells an exact replay from a different entry. The events stay as
+the history consumer writes them. An empty store asks for `Continuous { offset: None }`
+and builds the records from the first entry. A store with a saved offset P asks
+for `ContinuousWithState { offset: P }`. The host replays the engine to P
+without delivering those entries, then lends the state at P. The consumer
+checks the state's term and index against P, installs every record and
+confirms the state, retaining the token through queue pressure and lost
+replies. Entries then follow from P + 1; an entry at or below P stops it.
+Update and Delete images still check `before`, now against the installed
+records. A store that also holds the applied tx seq and chain hash of P
+compares those too.
+
+Opening a history example store drops its `records` table, replaces each kept
+body with its digest and marks the store as namespace version 2, in one
+transaction. The saved offset must name a kept entry first: otherwise the open
+refuses with code 1006 and changes nothing, so the history example still opens
+the store. After the change the history example refuses that store, so the
+change is one way. SQLite reuses the pages it frees; until then they may still
+hold the old bytes, and a `VACUUM` of the stopped store removes them.
+
 ## Latest-state reference consumer
 
 Build the [latest-state example](../../demo/projector-examples/examples/projector_latest.rs)
@@ -481,7 +734,7 @@ does not implement a network protocol or promise exactly-once delivery.
 The official Node selects this path with
 `"recovery_mode":"latest-state-only"`. Its inspect command checks the selected
 mode's capability without opening the report or preparing a model. The learner,
-External retention and enabled checkpoint-policy requirements still apply.
+`operator_cleanup` WAL retention and enabled checkpoint-policy requirements still apply.
 Continuous-history export and explicit Unix file offset storage remain separate
 paths. Build host and SDK from the paired revisions.
 

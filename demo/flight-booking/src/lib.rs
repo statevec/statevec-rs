@@ -84,24 +84,24 @@ impl FlightBookingRuntime {
     fn emit_flight_added<Tx: TypedTxContext + ?Sized>(
         tx: &mut Tx,
         flight_id: statevec::FixedBytes<16>,
-    ) {
-        tx.emit_typed_event::<FlightAdded>(FlightAdded::builder().set_flight_id(flight_id).build().expect("fixed-width payload"));
+    ) -> Result<(), Tx::Error> {
+        tx.emit_typed_event::<FlightAdded>(FlightAdded::builder().set_flight_id(flight_id).build().expect("fixed-width payload"))
     }
 
     fn emit_flight_removed<Tx: TypedTxContext + ?Sized>(
         tx: &mut Tx,
         flight_id: statevec::FixedBytes<16>,
-    ) {
+    ) -> Result<(), Tx::Error> {
         tx.emit_typed_event::<FlightRemoved>(
             FlightRemoved::builder().set_flight_id(flight_id).build().expect("fixed-width payload"),
-        );
+        )
     }
 
     fn emit_reserve_result<Tx: TypedTxContext + ?Sized>(
         tx: &mut Tx,
         command: &ReserveOrderAccess<'_>,
         result_code: u8,
-    ) {
+    ) -> Result<(), Tx::Error> {
         tx.emit_typed_event::<ReserveResult>(
             ReserveResult::builder()
                 .set_flight_id(command.flight_id())
@@ -110,7 +110,7 @@ impl FlightBookingRuntime {
                 .set_cabin_class(command.cabin_class())
                 .set_result_code(result_code)
                 .build().expect("fixed-width payload"),
-        );
+        )
     }
 
     fn emit_cancel_result<Tx: TypedTxContext + ?Sized>(
@@ -120,7 +120,7 @@ impl FlightBookingRuntime {
         order_id: statevec::FixedBytes<32>,
         cabin_class: u8,
         result_code: u8,
-    ) {
+    ) -> Result<(), Tx::Error> {
         tx.emit_typed_event::<CancelResult>(
             CancelResult::builder()
                 .set_flight_id(flight_id)
@@ -129,7 +129,7 @@ impl FlightBookingRuntime {
                 .set_cabin_class(cabin_class)
                 .set_result_code(result_code)
                 .build().expect("fixed-width payload"),
-        );
+        )
     }
 
     fn is_valid_cabin(cabin_class: u8) -> bool {
@@ -259,7 +259,7 @@ impl FlightBookingRuntime {
             flight.set_first_reserved(0);
         })
         .map_err(Into::into)?;
-        Self::emit_flight_added(tx, flight_id);
+        Self::emit_flight_added(tx, flight_id).map_err(Into::into)?;
         Ok(())
     }
 
@@ -277,7 +277,7 @@ impl FlightBookingRuntime {
         if retired.is_none() {
             return Err(Self::bad("flight not found"));
         }
-        Self::emit_flight_removed(tx, flight_id);
+        Self::emit_flight_removed(tx, flight_id).map_err(Into::into)?;
         Ok(())
     }
 
@@ -356,7 +356,7 @@ impl FlightBookingRuntime {
         ref_time_us: u64,
     ) -> Result<(), FlightBookingError> {
         if let Some(result_code) = self.reserve_failure_code(tx, &command)? {
-            Self::emit_reserve_result(tx, &command, result_code);
+            Self::emit_reserve_result(tx, &command, result_code).map_err(Into::into)?;
             return Ok(());
         }
 
@@ -407,7 +407,7 @@ impl FlightBookingRuntime {
         )
         .map_err(Into::into)?;
 
-        Self::emit_reserve_result(tx, &command, RESULT_ACCEPTED);
+        Self::emit_reserve_result(tx, &command, RESULT_ACCEPTED).map_err(Into::into)?;
         Ok(())
     }
 
@@ -438,7 +438,7 @@ impl FlightBookingRuntime {
                 command_order_id,
                 0,
                 RESULT_RESERVATION_NOT_FOUND,
-            );
+            ).map_err(Into::into)?;
             return Ok(());
         };
 
@@ -450,7 +450,7 @@ impl FlightBookingRuntime {
                 reservation.order_id,
                 reservation.cabin_class,
                 RESULT_RESERVATION_NOT_ACTIVE,
-            );
+            ).map_err(Into::into)?;
             return Ok(());
         }
 
@@ -462,7 +462,7 @@ impl FlightBookingRuntime {
                 reservation.order_id,
                 reservation.cabin_class,
                 RESULT_INVALID_CABIN,
-            );
+            ).map_err(Into::into)?;
             return Ok(());
         }
 
@@ -488,7 +488,7 @@ impl FlightBookingRuntime {
             reservation.order_id,
             reservation.cabin_class,
             RESULT_ACCEPTED,
-        );
+        ).map_err(Into::into)?;
         Ok(())
     }
 

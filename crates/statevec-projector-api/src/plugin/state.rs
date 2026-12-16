@@ -35,6 +35,15 @@ pub enum SnapshotRead<'a> {
 }
 enum ReadState { Reading(u64), End, Failed }
 
+/// The token domain of the host's state cut: a continuous-state cut never
+/// confirms a latest-state rebuild, nor the reverse.
+fn cut_purpose(initialization: crate::StartInstruction) -> &'static [u8; 8] {
+    match initialization {
+        crate::StartInstruction::ContinuousState { .. } => b"SVCSTA02",
+        // `acquire` refuses `DeliverEntries`, so no cut follows it.
+        crate::StartInstruction::Rebuild { .. } | crate::StartInstruction::DeliverEntries => b"SVRBLD02",
+    }
+}
 /// One source-worker borrow. Borrowed bytes cannot survive another read, finish
 /// or drop; this borrow cannot move to another thread.
 ///
@@ -62,7 +71,7 @@ pub struct SnapshotReader<'a> {
 }
 impl<'a> SnapshotReader<'a> {
     pub(super) fn acquire(host: &'a ScopeData, cookie: u64) -> Result<Self, F> {
-        let crate::StartInstruction::Rebuild { target } = host.initialization else {
+        let (crate::StartInstruction::Rebuild { target } | crate::StartInstruction::ContinuousState { target }) = host.initialization else {
             return Err(A::BindingMismatch.into());
         };
         let mut info = SvStateInfo::default();
@@ -141,7 +150,7 @@ impl<'a> SnapshotReader<'a> {
         let canonical = super::decode_call(status, Op::FinishSnapshot).is_ok();
         let result = call(status, Op::FinishSnapshot);
         let valid = canonical && match &result {
-            Ok(()) => returned == 0 && cut_binds(&raw.bytes, b"SVRBLD02", self.info.position),
+            Ok(()) => returned == 0 && cut_binds(&raw.bytes, cut_purpose(self.host.initialization), self.info.position),
             Err(F::SnapshotRead(R::Incomplete)) => returned == self.cookie && raw == SvRebuildCut::default(),
             Err(_) => (returned == 0 || returned == self.cookie) && raw == SvRebuildCut::default(),
         };

@@ -23,7 +23,7 @@ mod tx;
 
 pub use author::{
     CandidateAfterChange, CandidateChange, CandidateRead, ConfiguredCore, CoreConfig, CoreMetadata, CoreModule,
-    CoreRuntime, TxInvariantHook,
+    CoreRuntime, DueHook, DueRecordRef, TxInvariantHook,
 };
 pub use migration::{MigrationTx, SourceRecords, TargetRecords};
 pub use statevec_model::CoreVersion;
@@ -36,14 +36,5 @@ pub use core_failure::{
 pub use failure::{CoreAccessError, CoreSchemaError, CoreStorageError};
 pub use status::{CoreStatusDecodeError, SvStatus};
 
-#[cfg(test)]
-#[path = "ut_plugin_v3_status.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "ut_plugin_v3_core_status.rs"]
-mod core_tests;
-
-#[cfg(test)]
-#[path = "ut_plugin_v3_layout.rs"]
-mod layout_tests;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/core/plugin_tests.rs"));

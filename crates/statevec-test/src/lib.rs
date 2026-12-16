@@ -278,7 +278,10 @@ impl TestHost {
         self.events.clear();
     }
 
-    /// Returns host-side debug log messages captured in order.
+    /// Returns the `sv_debug!` lines of every transaction in order, including
+    /// those of refused and failed transactions. A node writes only the
+    /// lines of a result it installs: a batch that is not installed loses
+    /// the lines of all its members.
     pub fn debug_logs(&self) -> &[String] {
         &self.debug_logs
     }
@@ -429,6 +432,33 @@ impl TestHost {
             .expect("expected matching event in test host")
     }
 
+    fn validate_index_query(&self, kind: RecordKind, index: u8, bound_len: usize) -> Result<(), RuntimeHostError> {
+        statevec_model::registry::IndexBoundLength::check(bound_len as u64)
+            .map_err(|e| RuntimeHostError::new(format!("index bound length {} exceeds {}", e.actual, e.maximum)))?;
+        self.registry.require_canonical_index(kind, index).map_err(|error| {
+            use statevec_model::registry::IndexDeclarationError::*;
+            RuntimeHostError::new(match error {
+                UnknownKind { kind } => format!("unknown record kind {kind}"),
+                UnknownIndex { kind, index } => format!("unknown canonical index {index} for kind {kind}"),
+            })
+        })
+    }
+
+    fn index_entries(
+        &self,
+        kind: RecordKind,
+        index: u8,
+    ) -> impl Iterator<Item = (statevec_model::KeyBytes, SysId)> + '_ {
+        self.records
+            .iter()
+            .filter(move |(key, _)| key.kind == kind)
+            .filter_map(move |(key, data)| {
+                self.registry
+                    .encode_canonical_index(kind, index, data)
+                    .map(|encoded| (encoded, key.sys_id))
+            })
+    }
+
     /// Iterates visible record keys for one record kind.
     pub fn record_keys(&self, kind: RecordKind) -> Vec<RecordKey> {
         self.records.keys().copied().filter(|key| key.kind == kind).collect()
@@ -486,6 +516,14 @@ impl TestHost {
         self.transaction_with_time(Some(ref_tx_time_ns), operation)
     }
 
+    fn restore_keeping_debug_lines(&mut self, before: Self) {
+        let next_tx_seq = self.next_tx_seq;
+        let debug_logs = std::mem::take(&mut self.debug_logs);
+        *self = before;
+        self.next_tx_seq = next_tx_seq;
+        self.debug_logs = debug_logs;
+    }
+
     fn transaction_with_time<T, E>(
         &mut self,
         ref_tx_time_ns: Option<u64>,
@@ -502,16 +540,14 @@ impl TestHost {
                 self.tx_seq = before.tx_seq;
                 Ok(value)
             }
+            // A refused or failed transaction rolls back its effects but keeps
+            // its debug lines: they explain the refusal.
             Ok(Err(error)) => {
-                let next_tx_seq = self.next_tx_seq;
-                *self = before;
-                self.next_tx_seq = next_tx_seq;
+                self.restore_keeping_debug_lines(before);
                 Err(error)
             }
             Err(panic) => {
-                let next_tx_seq = self.next_tx_seq;
-                *self = before;
-                self.next_tx_seq = next_tx_seq;
+                self.restore_keeping_debug_lines(before);
                 resume_unwind(panic)
             }
         }
@@ -534,6 +570,33 @@ impl TestHost {
 }
 
 impl RuntimeHostContext for TestHost {
+    fn last_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<statevec_api::IndexRangeEdge, RuntimeHostError> {
+        TxReadContext::last_index_in_range_raw(self, kind, index, start, end)
+    }
+    fn first_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<statevec_api::IndexRangeEdge, RuntimeHostError> {
+        TxReadContext::first_index_in_range_raw(self, kind, index, start, end)
+    }
+    fn index_neighbor_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        key: &[u8],
+        direction: statevec_api::IndexKeyDirection,
+    ) -> Result<statevec_api::IndexNeighbor, RuntimeHostError> {
+        TxReadContext::index_neighbor_raw(self, kind, index, key, direction)
+    }
     fn ref_tx_time_ns_raw(&self) -> Result<u64, ReferenceTimeUnavailable> {
         self.ref_tx_time_ns.ok_or(ReferenceTimeUnavailable)
     }
@@ -629,13 +692,64 @@ impl RuntimeHostContext for TestHost {
         TxReadContext::count_index_prefix_capped_raw(self, kind, index_id, prefix, cap)
     }
 
-    fn debug_log(&mut self, message: String) -> Result<(), RuntimeHostError> {
-        self.debug_logs.push(message);
-        Ok(())
+    fn __sv_debug(&mut self, line: statevec_api::debug_line::DebugLineFormat<'_>) {
+        TxWriteContext::__sv_debug(self, line);
     }
 }
 
 impl TxReadContext for TestHost {
+    fn index_neighbor_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        key: &[u8],
+        direction: statevec_api::IndexKeyDirection,
+    ) -> Result<statevec_api::IndexNeighbor, Self::Error> {
+        self.validate_index_query(kind, index, key.len())?;
+        let entries = self.index_entries(kind, index);
+        let selected = match direction {
+            statevec_api::IndexKeyDirection::Previous => entries.filter(|(k, _)| k.as_slice() < key).max(),
+            statevec_api::IndexKeyDirection::Next => entries.filter(|(k, _)| k.as_slice() > key).min(),
+        };
+        if selected
+            .as_ref()
+            .is_some_and(|(key, _)| key.len() > statevec_model::MAX_CANONICAL_INDEX_KEY_BYTES)
+        {
+            return Err(RuntimeHostError::new("encoded index neighbor exceeds the canonical key limit"));
+        }
+        Ok(selected.map_or(statevec_api::IndexNeighbor::Empty, |(key, sys_id)| statevec_api::IndexNeighbor::Found {
+            key,
+            sys_id,
+        }))
+    }
+    fn first_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<statevec_api::IndexRangeEdge, Self::Error> {
+        self.validate_index_query(kind, index, start.len().max(end.len()))?;
+        let first = self
+            .index_entries(kind, index)
+            .filter(|(k, _)| start <= k.as_slice() && k.as_slice() <= end)
+            .min();
+        Ok(first.map_or(statevec_api::IndexRangeEdge::Empty, |(_, id)| statevec_api::IndexRangeEdge::Found(id)))
+    }
+    fn last_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<statevec_api::IndexRangeEdge, Self::Error> {
+        self.validate_index_query(kind, index, start.len().max(end.len()))?;
+        let last = self
+            .index_entries(kind, index)
+            .filter(|(k, _)| start <= k.as_slice() && k.as_slice() <= end)
+            .max();
+        Ok(last.map_or(statevec_api::IndexRangeEdge::Empty, |(_, id)| statevec_api::IndexRangeEdge::Found(id)))
+    }
     type Error = RuntimeHostError;
 
     fn ref_tx_time_ns_raw(&self) -> Result<u64, ReferenceTimeUnavailable> {
@@ -661,13 +775,7 @@ impl TxReadContext for TestHost {
         prefix: &[u8],
         cap: usize,
     ) -> Result<CanonicalIndexCount, Self::Error> {
-        let definition = self
-            .registry
-            .try_get(kind)
-            .ok_or_else(|| RuntimeHostError::new(format!("unknown record kind {kind}")))?;
-        if !definition.canonical_indexes.iter().any(|index| index.id == index_id) {
-            return Err(RuntimeHostError::new("unknown canonical index"));
-        }
+        self.validate_index_query(kind, index_id, prefix.len())?;
         if cap == 0 {
             return Ok(CanonicalIndexCount::AtLeast(0));
         }
@@ -682,9 +790,6 @@ impl TxReadContext for TestHost {
                 .registry
                 .encode_canonical_index(kind, index_id, data)
                 .ok_or_else(|| RuntimeHostError::new("cannot encode canonical index"))?;
-            if prefix.len() > index.len() {
-                return Err(RuntimeHostError::new("index prefix exceeds key length"));
-            }
             if index.starts_with(prefix) {
                 count += 1;
                 if count == cap {
@@ -693,6 +798,37 @@ impl TxReadContext for TestHost {
             }
         }
         Ok(CanonicalIndexCount::Exact(count))
+    }
+
+    fn scan_index_prefix_capped_raw(
+        &self,
+        kind: RecordKind,
+        index_id: u8,
+        prefix: &[u8],
+        cap: usize,
+        visit: &mut dyn FnMut(RecordKey),
+    ) -> Result<CanonicalIndexCount, Self::Error> {
+        self.validate_index_query(kind, index_id, prefix.len())?;
+        let mut matches = Vec::new();
+        for (key, data) in &self.records {
+            if key.kind != kind {
+                continue;
+            }
+            let index = self
+                .registry
+                .encode_canonical_index(kind, index_id, data)
+                .ok_or_else(|| RuntimeHostError::new("cannot encode canonical index"))?;
+            if index.starts_with(prefix) {
+                matches.push((index, *key));
+            }
+        }
+        // The production engine orders entries by encoded key, then sys id.
+        matches.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.sys_id.cmp(&right.1.sys_id)));
+        let count = matches.len().min(cap);
+        for (_, key) in matches.into_iter().take(cap) {
+            visit(key);
+        }
+        Ok(if count >= cap { CanonicalIndexCount::AtLeast(cap) } else { CanonicalIndexCount::Exact(count) })
     }
 }
 
@@ -749,12 +885,18 @@ impl TxWriteContext for TestHost {
         Ok(true)
     }
 
-    fn emit_event_raw(&mut self, event_kind: statevec_model::EventKind, payload: Vec<u8>) {
+    fn emit_event_raw(&mut self, event_kind: statevec_model::EventKind, payload: Vec<u8>) -> Result<(), Self::Error> {
         self.events.push(TestEvent { event_kind, payload });
+        Ok(())
     }
 
-    fn debug_log(&mut self, message: String) {
-        self.debug_logs.push(message);
+    /// Always captures, cut and isolated as on a node; a line whose
+    /// formatting failed is lost there too.
+    fn __sv_debug(&mut self, line: statevec_api::debug_line::DebugLineFormat<'_>) {
+        let line = statevec_api::debug_line::format_line(line);
+        if !line.failed() {
+            self.debug_logs.push(line.text().to_owned());
+        }
     }
 }
 
@@ -879,6 +1021,64 @@ mod tests {
         TestHost::new(SchemaRegistry::with_records(statevec_model::Version::new(1, 0), &[*Item::definition()]))
     }
 
+    /// A generic handler bounded only by `TypedTxContext`.
+    fn log_limit<Tx: statevec_api::TypedTxContext + ?Sized>(tx: &mut Tx, limit: u64) {
+        statevec_api::sv_debug!(tx, "limit {limit}");
+    }
+
+    #[test]
+    fn sv_debug_lines_are_kept_through_both_paths_and_a_refusal() {
+        let mut host = item_host();
+        // The native path: `TestHost` is a raw transaction context.
+        log_limit(&mut host, 1);
+        // The plugin bridge: the same handler on `dyn RuntimeHostContext`.
+        let refused: Result<(), ()> = host.transaction(|tx| {
+            create_item(tx, 1, 101, 7);
+            log_limit(tx as &mut dyn RuntimeHostContext, 2);
+            Err(())
+        });
+        assert!(refused.is_err());
+        assert_eq!(host.record_count(), 0, "the refusal rolled back its record");
+        assert_eq!(host.debug_logs(), ["limit 1", "limit 2"], "and kept its line");
+    }
+
+    #[test]
+    fn prefix_count_and_scan_distinguish_invalid_queries_from_longer_prefixes() {
+        let definition = statevec_model::RecordDefinition {
+            canonical_indexes: &[statevec_model::CanonicalIndexDefinition {
+                id: 0,
+                name: "by_owner",
+                fields: &["owner"],
+                encode: None,
+            }],
+            ..*Item::definition()
+        };
+        let mut host = TestHost::new(SchemaRegistry::with_records(statevec_model::Version::new(1, 0), &[definition]));
+        let row = create_item(&mut host, 1, 101, 7);
+        let key = 7u64.to_be_bytes();
+        let mut longer = key.to_vec();
+        longer.push(0);
+        for (prefix, expected) in [(key.as_slice(), Some(row)), (longer.as_slice(), None), (&[0; 64], None)] {
+            let mut visits = Vec::new();
+            let count = TxReadContext::count_index_prefix_capped_raw(&host, Item::KIND, 0, prefix, 2).unwrap();
+            let scan =
+                TxReadContext::scan_index_prefix_capped_raw(&host, Item::KIND, 0, prefix, 2, &mut |k| visits.push(k))
+                    .unwrap();
+            assert_eq!(count, CanonicalIndexCount::Exact(usize::from(expected.is_some())));
+            assert_eq!(scan, count);
+            assert_eq!(visits.as_slice(), expected.as_slice());
+        }
+        for (kind, index, prefix) in [(Item::KIND, 0, &[0; 65][..]), (Item::KIND, 99, &[]), (99, 0, &[])] {
+            assert!(TxReadContext::count_index_prefix_capped_raw(&host, kind, index, prefix, 0).is_err());
+            assert!(
+                TxReadContext::scan_index_prefix_capped_raw(&host, kind, index, prefix, 0, &mut |_| panic!(
+                    "invalid query visited a record"
+                ))
+                .is_err()
+            );
+        }
+    }
+
     fn create_item(host: &mut TestHost, item_id: u64, external_id: u64, owner: u64) -> RecordKey {
         RuntimeHostContextExt::create_typed::<Item, _>(host, |item| {
             item.init_item_id(item_id)
@@ -956,6 +1156,80 @@ mod tests {
             CanonicalIndexCount::Exact(1)
         );
         assert_eq!(host.expect::<Item, _>(Item::unique_key(2), |item| item.owner()), 8);
+    }
+
+    #[test]
+    fn typed_neighbors_skip_equal_composite_keys_on_the_runtime_host_bridge() {
+        use statevec_api::{
+            IndexNeighbor::{Empty, Found},
+            TypedTxContext,
+        };
+        let mut host = item_host();
+        let low = create_item(&mut host, 1, 101, 2);
+        create_item(&mut host, 2, 102, 7);
+        let high_id = create_item(&mut host, 3, 103, 7);
+        let bridge: &mut dyn RuntimeHostContext = &mut host;
+        let anchor = Item::index_by_owner_status_prefix1(7);
+        assert_eq!(
+            bridge.prev_index_key::<Item>(0, &anchor).unwrap(),
+            Found { key: Item::index_by_owner_status(2, 1), sys_id: low.sys_id }
+        );
+        assert_eq!(
+            bridge.next_index_key::<Item>(0, &anchor).unwrap(),
+            Found { key: Item::index_by_owner_status(7, 1), sys_id: 2 }
+        );
+        let after = Item::index_by_owner_status_prefix1(8);
+        assert_eq!(
+            bridge.prev_index_key::<Item>(0, &after).unwrap(),
+            Found { key: Item::index_by_owner_status(7, 1), sys_id: high_id.sys_id }
+        );
+        assert_eq!(bridge.next_index_key::<Item>(0, &after).unwrap(), Empty);
+    }
+
+    #[test]
+    fn range_and_neighbor_queries_agree_through_the_dynamic_host() {
+        use statevec_api::{
+            IndexRangeEdge::{Empty, Found},
+            TypedTxContext,
+        };
+        let mut host = item_host();
+        let first = create_item(&mut host, 1, 101, 7);
+        let last = create_item(&mut host, 2, 102, 7);
+        let exact = Item::index_by_owner_status(7, 1);
+        let maximum = [255; statevec_model::MAX_CANONICAL_INDEX_KEY_BYTES];
+        let oversized = [255; statevec_model::MAX_CANONICAL_INDEX_KEY_BYTES + 1];
+        assert_eq!(host.first_index_in_range::<Item>(0, &exact, &exact).unwrap(), Found(first.sys_id));
+        assert_eq!(host.last_index_in_range::<Item>(0, &exact, &maximum).unwrap(), Found(last.sys_id));
+        let bridge: &mut dyn RuntimeHostContext = &mut host;
+        assert_eq!(bridge.first_index_in_range::<Item>(0, &exact, &exact).unwrap(), Found(first.sys_id));
+        assert_eq!(bridge.last_index_in_range::<Item>(0, &exact, &maximum).unwrap(), Found(last.sys_id));
+        assert_eq!(bridge.last_index_in_range::<Item>(0, &maximum, &[]).unwrap(), Empty);
+        assert!(bridge.last_index_in_range::<Item>(0, &[], &oversized).is_err());
+        assert!(bridge.first_index_in_range::<Item>(0, &oversized, &[]).is_err());
+        assert!(bridge.prev_index_key::<Item>(99, &exact).is_err());
+        assert!(bridge.next_index_key::<Item>(99, &exact).is_err());
+        assert!(bridge.last_index_in_range::<Item>(99, &maximum, &[]).is_err());
+    }
+
+    #[test]
+    fn index_scan_visits_one_prefix_in_index_order_up_to_its_cap() {
+        let mut host = item_host();
+        let first = create_item(&mut host, 1, 101, 7);
+        create_item(&mut host, 2, 102, 8);
+        let third = create_item(&mut host, 3, 103, 7);
+        let prefix = Item::index_by_owner_status_prefix1(7);
+        let scan = |host: &TestHost, cap| {
+            let mut keys = Vec::new();
+            let count = TxReadContext::scan_index_prefix_capped_raw(host, Item::KIND, 0, &prefix, cap, &mut |key| {
+                keys.push(key)
+            })
+            .unwrap();
+            (count, keys)
+        };
+        assert_eq!(scan(&host, 3), (CanonicalIndexCount::Exact(2), vec![first, third]));
+        assert_eq!(scan(&host, 2), (CanonicalIndexCount::AtLeast(2), vec![first, third]));
+        assert_eq!(scan(&host, 1), (CanonicalIndexCount::AtLeast(1), vec![first]));
+        assert!(TxReadContext::scan_index_prefix_capped_raw(&host, Item::KIND, 9, &prefix, 1, &mut |_| ()).is_err());
     }
 
     #[test]
@@ -1112,8 +1386,7 @@ mod tests {
             tx: &mut dyn RuntimeHostContext,
             command: &dyn RuntimeCommandEnvelope,
         ) -> Result<(), RuntimePluginError> {
-            tx.debug_log(format!("command_kind={}", command.command_kind()))
-                .map_err(|err| RuntimePluginError::new(err.message))?;
+            statevec_api::sv_debug!(tx, "command_kind={}", command.command_kind());
             tx.emit_typed_event_raw(AssetCreated::KIND, command.payload())
                 .map_err(|err| RuntimePluginError::new(err.message))
         }

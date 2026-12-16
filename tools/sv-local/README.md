@@ -20,7 +20,7 @@ copying its process management. With a source checkout, add this directory to
 
 ## Artifact selection and initialization
 
-For a release bundle, use its `profiles/` and follow the bundle's `README.md`.
+For a release bundle, use the local JSON profiles in `examples/profiles/` and follow its `README.md`. RC1 kept these profiles under `profiles/`.
 The profiles point to the shared `statevec.release-manifest` in
 `artifacts.json`. The launcher checks the native target, SDK revision and
 file digests, and resolves asset paths relative to the bundle. A shipped
@@ -64,36 +64,39 @@ The Core package contains its configuration and artifact. The launcher passes
 the store selection to Node; Node checks and loads it. Store provisioning and
 binding remain explicit operations, separate from startup and reopen.
 
-`init PROFILE ROOT` reads a JSON object with `format`, `version`, `artifacts` (manifest
+`init PROFILE ROOT` reads a JSON object with `format_type`, `format_version`, `artifacts` (manifest
 path), `base_port`, `node` (shared official Node configuration), `core` and an
-optional `projector`. Relative paths are relative to PROFILE, not cwd.
-Omitting `initial_voters` selects `[1]`; omitting `learner_only_peers` selects
+optional `learners`, `projector`, `spares` and `per_peer`. The CLI resolves
+profile paths from the directory containing PROFILE.
+Omitting `node.initial_voters` selects `[1]`; omitting `learners` selects
 no learners. Its only node is the leader, so with one voter and no learners
 the launcher also enables direct client reads there, leader reads included
-(`"client_reads": {"enabled": true, "leader": true}`), unless the profile's
-`node` sets `client_reads` itself. Every other topology keeps Node's default,
-client reads off; enable them explicitly where wanted. This single-voter
-profile is the default local setup:
+(`"serve_client_reads": "always"`), unless the profile's
+`node` sets `serve_client_reads` itself. Every other topology keeps Node's default,
+client reads off; enable them explicitly where wanted. Each `init` starts a
+new history: it generates that history's `genesis_config_hash` and stores it
+in `deployment.json` and every node file, so restarts and spares reuse it.
+A profile whose `node` sets `genesis_config_hash` is refused, since a
+rebuilt cluster with an old hash would take the old cluster's identity.
+This single-voter profile is the default local setup:
 
 ```json
 {
-  "format": "statevec.local-profile",
-  "version": 1,
+  "format_type": "statevec.local-profile",
+  "format_version": 1,
   "artifacts": "artifacts.json",
   "base_port": 24100,
   "node": {
     "cluster_name": "application-demo",
-    "cluster_mode": "cross_check",
-    "genesis_config_hash": "REPLACE_WITH_APPLICATION_ARRAY_OF_32_BYTES",
-    "streams": [[7, 1]],
-    "raft_tick_millis": 10,
-    "raft_log_retention": "checkpoint",
-    "checkpoint_interval_raft_indices": 1000,
-    "checkpoint_min_selected_duration_ms": 3600000
+    "execution_mode": "cross_check",
+    "raft_tick_ms": 10,
+    "wal_retention": "after_checkpoint",
+    "checkpoint_every_entries": 1000,
+    "checkpoint_min_hold_ms": 3600000
   },
   "core": {
-    "store_path": "materials",
-    "initial_core_version": "REPLACE_WITH_V0_FROM_PROVISION"
+    "package_store_dir": "materials",
+    "initial_core_version": "REPLACE_WITH_0x_V0_FROM_PROVISION"
   }
 }
 ```
@@ -102,31 +105,127 @@ Replace both placeholders with the application's actual values. The Core
 declaration also accepts Node's optional `max_load_attempts` and
 `max_artifact_bytes` limits. Old Core `artifact/path/sha256/config_path` fields
 are rejected; update the profile explicitly to use its provisioned store.
-The Python `initialize` API requires an absolute `store_path`; the CLI resolves
+The Python `initialize` API requires an absolute `package_store_dir`; the CLI resolves
 relative paths against PROFILE.
 
 The TCP launcher assigns four consecutive loopback ports per peer. For slot
-`s`, ingress is `base_port + 4*s`, Control is `+1`, bulk is `+2`, and admin
-is `+3`. The slot order remains voters followed by learners. Validate
+`s`, ingress is `base_port + 4*s`, Raft is `+1`, snapshot is `+2`, and admin
+is `+3`. The slot order is voters, learners, then spares. Each node file
+states its own `member_role` and listen addresses and names the shared
+`peer-routes.json` (`statevec.peer-routes`, `routes_version` 1), which routes
+every slot. Validate
 `1024 <= base_port` and `base_port + 4*N - 1 <= 65535` before creating files.
 The generated `deployment.json` uses `statevec.deployment` and version 1.
 Its `port` field is the base. `run` checks the format and version before
 starting a child.
 The launcher supplies the per-node admin fields; shared templates cannot set
-them. It also gives each peer its own `checkpoint_root`, the sibling
+them. It also gives each peer its own `checkpoint_dir`, the sibling
 `checkpoints-<peer>` of its `root-<peer>` data root; a template that sets
-`checkpoint_root` is refused, since one value would be shared by every peer.
+`checkpoint_dir` is refused, since one value would be shared by every peer.
 Both roots share the local filesystem, which does not qualify installed I/O
 behavior. Metrics is optional and separate from this four-port layout.
 
-Explicit multi-peer profiles remain available, with at most 16 peers.
-A Projector requires an additional learner. For that profile,
-declare `learner_only_peers`, use `external` retention, and supply a
-`projector` object with `artifact`, `target`, `config_path`, `id`, `projector_id`
-and `recovery_mode`. Only learners receive that configuration. Projector
-artifact paths and hashes still come from the artifact manifest.
+`init` fixes the slots and their ports; `run` never edits the routes document.
+To change a route after `init`, write `peer-routes.json` with
+`routes_version` one higher and run `sv-admin --admin-addr ADDR
+reload-peer-routes` on every running node. The reply lists the added,
+changed and removed peer IDs. A lower version, or the same version with
+different content, is refused with exit 4 and changes nothing. A stopped
+node reads the current file when it starts. Routes never admit a member.
+
+Explicit multi-peer profiles remain available, with at most 32 provisioned
+IDs, spares included. The profile's top-level `learners` lists the members
+the launcher starts with the `learner` role and admits; it is not written to
+any node file. Every node file carries the same `initial_voters` and states
+only its own `member_role` (`voter` for initial voters, `learner` for the
+listed learners). A `node` template that still sets `learner_only_peers` or
+`peers` is refused before any file is written: both fields were removed.
+
+Provision unstarted members with the optional `spares` object (Python
+`initialize(..., spares=...)`): `{"voter": [IDS], "learner": [IDS]}`, by member
+role, the groups `sv-admin remaining-spares` reports. The routes document lists
+each spare with its slot's Raft and snapshot addresses; `voter` spares get
+`member_role: voter` and `learner` spares `learner`. Each spare also gets its
+roots and a Node config (learner spares with the projector binding), and
+`deployment.json` records it under `spares`. `run` never starts or admits a
+spare: start it and admit it with the membership procedure when it is needed.
+A Projector requires a learner. To start one with the profile, list it in
+`learners` and use `operator_cleanup` WAL retention. Supply a shared
+`projector` object with `artifact`, `target`, `id`, `projector_id` and
+`recovery_mode`. The artifact path and digest come from the manifest. Its
+optional `config_path` provides the default application config for all
+attached learners.
+
+### Per-peer Projector configuration and metrics
+
+`per_peer` is an optional map keyed by provisioned peer ID. Learners can
+override `projector_config_path`, and every peer can set
+`metrics_listen_addr`. For two started history learners, the relevant
+profile fields look like this on an x86-64 Linux host.
+
+```json
+{
+  "learners": [4, 5],
+  "projector": {
+    "artifact": "history",
+    "target": "x86_64-unknown-linux-gnu",
+    "id": "history",
+    "projector_id": "application-history",
+    "recovery_mode": "continuous-history"
+  },
+  "per_peer": {
+    "4": {"projector_config_path": "history-4/config.json", "metrics_listen_addr": "127.0.0.1:9464"},
+    "5": {"projector_config_path": "history-5/config.json", "metrics_listen_addr": "127.0.0.1:9465"}
+  }
+}
+```
+
+The Python `initialize(..., per_peer=...)` API accepts integer peer IDs
+or their decimal strings. It takes absolute application config paths when
+called without a profile. Each started Projector needs a distinct resolved
+config path. Keep the same logical `projector_id` and configure independent
+application state and offset stores in those files. Two config files can
+still name the same store. The SDK's `FileOffsetStore::open` acquires a
+sidecar writer lock and reports `OffsetStoreError::WriterInUse` to a second
+writer on that offset path. Custom stores and sinks enforce their own
+writer policy.
+
+For a single started Projector, `--projector-config` supplies its application
+config path. With multiple started Projectors, assign the paths in the
+profile. An unassigned cold replacement learner can share the default
+`projector.config_path` for exclusive use. Give it its own config and store
+before starting it alongside the original learner.
+
+For a profile that starts two or more members, move a scalar
+`node.metrics_listen_addr` into `per_peer` and give each enabled listener
+its own endpoint. With a single started member, a scalar configures that
+member alone. Use one of the scalar or per-peer forms. Unassigned peers have
+metrics disabled. The launcher checks the enabled endpoints against each
+other and the four-port slots of all provisioned peers, including cold
+spares.
+
+A profile `node.service_log` object is copied into every member's
+configuration, with its `dir` expanded to `<dir>/<history>/peer-<id>/` per
+member, so each member writes, rotates and prunes its own `node.log`.
+`<history>` is the first 16 hex digits of the deployment's generated
+`genesis_config_hash`: two deployments made from one profile, running
+together or one after the other, never share a file. A relative `dir`
+resolves against the profile's directory; the Python API without a profile
+takes an absolute one. `per_peer` has no log field: the expansion already
+keeps the directories distinct. Without a `dir`, each member logs to its
+`node-<id>.log` beside the deployment, as before.
 
 Node validates the complete configuration and decides admission and recovery.
+If `sv-local` reports a proposal receipt write failure, retain its output.
+The printed `sv-admin add-member` command includes the original intent
+and the complete report as `--recover-receipt`. Repair the intent directory
+and use the current leader's address and peer ID when running this command.
+The receipt can be restored while the deployment is stopped. A
+`leader_unavailable` result means the local write succeeded and the
+command reached its first live check. Resolve any local file error before
+`sv-local run ROOT existing`. Keep the original intent file. If the
+admission process itself times out, retain the reported intent path and
+reconcile the same intent on the current leader.
 Before adding a configured learner, the launcher derives the expected cluster
 and receiving peer from local Node inspection and passes them to the admin
 command. It never learns the intended identity from an answering TCP endpoint.
@@ -153,30 +252,43 @@ sv-local run /absolute/path/cluster fresh
 sv-local run /absolute/path/cluster existing
 ```
 
+With learners configured, the launcher starts each candidate before requesting
+admission. Only an initial voter creates the history with plain `fresh`: on a
+`fresh` run the launcher saves the record the first voter's root exports
+(`sv-node export-genesis`) as `genesis.record` in the deployment directory, and
+starts each learner with `fresh --genesis-record` on it. A spare joins the same
+way. The launcher reads the join request ID from that node's local root using
+`sv-node inspect --root`. It supplies the provisioned ID and the candidate
+admin address to `sv-admin add-member`. Each learner has an operator intent
+at `member-PEER.svmi` in the deployment directory. Retain it across restarts
+and leader changes. Startup completes after the leader confirms the same peer
+and join request ID. Local learners are admitted in ascending ID order above
+the highest initial voter. Allocate unused spares above all started members.
+
 After the node becomes leader, initialize the Core explicitly from another
 terminal with the same admin binary. Read the generated node configuration's
-`admin_listen_ip`/`admin_listen_port`; replace the illustrative port 7401 below
+`admin_listen_addr`; replace the illustrative port 7401 below
 with its actual port. The launcher assigns a dedicated loopback admin port
 per node, separate from ingress and both peer transports.
 
 ```sh
 cat > /absolute/path/prepared-members.json <<'JSON'
-{"format":"statevec.members","version":1,"members":[{"peer_id":"1","admin_ip":"127.0.0.1","admin_port":7401}]}
+{"format_type":"statevec.members","format_version":1,"members":[{"peer_id":"1","admin_addr":"127.0.0.1:7401"}]}
 JSON
-/absolute/path/to/sv-admin --admin-ip 127.0.0.1 --admin-port 7401 \
+/absolute/path/to/sv-admin --admin-addr 127.0.0.1:7401 \
   query-active-core
 ```
 
 For this single-node profile, verify `local.package.core_version` equals
 `lifecycle.initial_version` in the answer and copy its
 `local.package.package_digest` as `V0_PACKAGE_DIGEST` below. Multi-member
-profiles must list every applied voter and learner's admin IP/port and prepare the
+profiles must list every applied voter and learner's admin address and prepare the
 same V0 package on each before submitting.
 
 ```sh
-/absolute/path/to/sv-admin --admin-ip 127.0.0.1 --admin-port 7401 \
+/absolute/path/to/sv-admin --admin-addr 127.0.0.1:7401 \
   create-lifecycle-intent --intent /absolute/path/initialize.svi0 --initialize-core
-/absolute/path/to/sv-admin --admin-ip 127.0.0.1 --admin-port 7401 \
+/absolute/path/to/sv-admin --admin-addr 127.0.0.1:7401 \
   submit-lifecycle --intent /absolute/path/initialize.svi0 \
   --prepared-members /absolute/path/prepared-members.json \
   --package-digest V0_PACKAGE_DIGEST
@@ -212,3 +324,46 @@ Application code may subclass `Deployment` to add its services and readiness
 after `super().start(mode)`, using `spawn`/`adopt_child` for the same teardown.
 Business initialization, REST/WS routes, credentials, market feeds and trade
 smoke workloads stay in the application. Child startup is not application-ready.
+
+## Cluster status
+
+`status` prints one read-only table of every member, from the same public
+admin reads an operator would run by hand:
+
+```sh
+sv-local status /absolute/path/cluster            # a local deployment root
+sv-local status /absolute/path/cluster --watch    # redraw every 5 s
+sv-local status --members-file /absolute/members.json --admin /absolute/path/to/sv-admin
+```
+
+```text
+Node       Role         Term  Raft index       tx_seq  tx_chain_hash             Uptime    CPU  Memory (RSS)  Page memory        Checkpoint
+---------  -----------  ----  ----------  -----------  ------------------------  ------  -----  ------------  -----------------  ----------
+voter-1    leader          1   1,540,510  144,145,408  531d31…a31ec7 @1,540,510  7h 27m  16.0%       1.5 GiB  735 MiB / 2.0 GiB  #1,442,888
+learner-4  learner         1   1,540,510  144,145,408  531d31…a31ec7 @1,540,510  1h 52m  30.0%       4.9 GiB  735 MiB / 2.0 GiB  #1,370,777
+peer-5     unreachable     —           —            —  —                              —      —             —  —                           —
+```
+
+- **Members.** A root lists its started voters and learners and reads each
+  admin address from its Node config; spares are not shown. Any other
+  cluster is named by the `statevec.members` file that `check-restart`,
+  `transfer-leader` and `cleanup-wal --members-file` read, with the
+  `sv-admin` binary to use.
+- **Per member.** `query-membership` gives the role, term, applied index,
+  tx_seq and `tx_chain_hash`, all from one answer, so the hash is shown
+  with the index it belongs to; members at the same index hold the same
+  hash. The `memory` and `checkpoint` observation groups give the engine's
+  allocated page memory and the selected checkpoint's Raft index. Members are read in
+  parallel, each read bounded by 500 ms, and nothing is retried.
+- **Unreachable.** A member that does not answer `query-membership`, or
+  answers as another peer, stays in the table as `unreachable`. A group that
+  does not answer leaves its columns as `—`.
+- **Process columns.** With a root, uptime, CPU (percent of one core) and
+  resident memory come from this host's `/proc`, for the `sv-node` process
+  started with that member's config path, or otherwise the only one given a
+  config of that file name (a copy inside a container). A members file
+  names no config, so those columns show `—`.
+- **Scope.** The table is for people; scripts read `sv-admin` JSON. It
+  compares nothing with a threshold and does not certify quorum or
+  consistency. Each member is read at a slightly different moment, so
+  indexes can differ by a few entries on a busy cluster.

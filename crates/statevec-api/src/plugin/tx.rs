@@ -25,7 +25,10 @@ use std::ffi::c_void;
 /// }
 /// ```
 pub struct PluginTx<'call> {
-    table: &'call SvTx,
+    /// The accepted extent of the host table. `debug_log` stays `None` unless
+    /// the host lends it for this call.
+    table: SvTx,
+    lent: std::marker::PhantomData<&'call SvTx>,
     pub(super) failure: CallFailure,
 }
 
@@ -35,8 +38,24 @@ impl<'call> PluginTx<'call> {
     /// current Core C ABI signatures and never unwind, retain loans or run callbacks in
     /// parallel. The table header must be readable even when incompatible.
     pub(super) unsafe fn from_raw(raw: *const SvTx) -> Result<Self, CoreAbiError> {
-        // SAFETY: forwarding the caller's header/table lifetime obligation.
-        let table = unsafe { table(raw, CORE_TX_KIND, CORE_BASE_CAPABILITIES)? };
+        // Every slot before `debug_log` is required; the host lends that one
+        // only while it captures debug lines.
+        let base = std::mem::offset_of!(SvTx, debug_log);
+        // SAFETY: forwarding the caller's readable-header obligation.
+        let header = unsafe { checked_header(raw, CORE_TX_KIND, CORE_TX_CAPABILITIES, base as u64)? };
+        let debug = header.provided_caps & CORE_DEBUG_LOG_CAPABILITY != 0;
+        let extent = if debug { size_of::<SvTx>() } else { base };
+        if header.table_bytes < extent as u64 {
+            return Err(CoreAbiError::TableSize { expected: extent as u64, actual: header.table_bytes });
+        }
+        let mut copy = std::mem::MaybeUninit::<SvTx>::zeroed();
+        // SAFETY: the header check accepted `extent` readable bytes of an
+        // immutable table. All-zero bytes are a valid SvTx: integers, a null
+        // context and `None` callbacks, so the unread tail is `debug_log: None`.
+        let mut table = unsafe {
+            std::ptr::copy_nonoverlapping(raw.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), extent);
+            copy.assume_init()
+        };
         if table.context.is_null()
             || table.time_ns.is_none()
             || table.tx_seq.is_none()
@@ -51,10 +70,19 @@ impl<'call> PluginTx<'call> {
             || table.delete_record.is_none()
             || table.delete_uk.is_none()
             || table.emit_event.is_none()
+            || table.scan_prefix.is_none()
+            || table.first_in_range.is_none()
+            || table.last_in_range.is_none()
+            || table.index_neighbor.is_none()
         {
             return Err(CoreAbiError::NullPointer);
         }
-        Ok(Self { table, failure: CallFailure::default() })
+        // A null slot is capture off, never a failure: the debug slot must
+        // not change a transaction's outcome.
+        if !debug {
+            table.debug_log = None;
+        }
+        Ok(Self { table, lent: std::marker::PhantomData, failure: CallFailure::default() })
     }
 
     fn scalar(
@@ -100,6 +128,101 @@ impl<'call> PluginTx<'call> {
 }
 
 impl TxReadContext for PluginTx<'_> {
+    fn first_index_in_range_raw(
+        &self,
+        kind: u16,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<crate::IndexRangeEdge, Self::Error> {
+        self.failure.current()?;
+        let (mut found, mut id) = (0, 0);
+        // SAFETY: the checked callback and both input loans live until it returns.
+        let status = unsafe {
+            (self.table.first_in_range.unwrap())(
+                self.table.context,
+                kind,
+                index,
+                SvBytes::borrowed(start),
+                SvBytes::borrowed(end),
+                &mut found,
+                &mut id,
+            )
+        };
+        self.failure.check(status)?;
+        flag(found)
+            .map(|found| if found { crate::IndexRangeEdge::Found(id) } else { crate::IndexRangeEdge::Empty })
+            .inspect_err(|source| self.failure.remember(source))
+    }
+    fn index_neighbor_raw(
+        &self,
+        kind: u16,
+        index: u8,
+        key: &[u8],
+        direction: crate::IndexKeyDirection,
+    ) -> Result<crate::IndexNeighbor, Self::Error> {
+        self.failure.current()?;
+        let tag = match direction {
+            crate::IndexKeyDirection::Previous => 0,
+            crate::IndexKeyDirection::Next => 1,
+        };
+        let mut out = SvIndexNeighbor::EMPTY;
+        // SAFETY: the checked callback borrows the live context, anchor and fixed-size output for this call.
+        self.failure
+            .check(unsafe {
+                (self.table.index_neighbor.unwrap())(self.table.context, kind, index, tag, SvBytes::borrowed(key), &mut out)
+            })?;
+        let result = match out.presence {
+            0 => Ok(crate::IndexNeighbor::Empty),
+            1 => match out.key.get(..out.key_len as usize) {
+                None => {
+                    Err(abi(CoreAbiError::Length { actual: u64::from(out.key_len), maximum: out.key.len() as u64 }))
+                }
+                Some(encoded)
+                    if matches!(
+                        (direction, encoded.cmp(key)),
+                        (crate::IndexKeyDirection::Previous, std::cmp::Ordering::Less)
+                            | (crate::IndexKeyDirection::Next, std::cmp::Ordering::Greater)
+                    ) =>
+                {
+                    Ok(crate::IndexNeighbor::Found {
+                        key: statevec_model::KeyBytes::from_slice(encoded),
+                        sys_id: out.sys_id,
+                    })
+                }
+                // The host declared one neighbor but supplied zero keys on the requested side.
+                Some(_) => Err(abi(CoreAbiError::CallbackCount { expected: 1, actual: 0 })),
+            },
+            actual => Err(abi(CoreAbiError::Flag { actual })),
+        };
+        result.inspect_err(|error| self.failure.remember(error))
+    }
+    fn last_index_in_range_raw(
+        &self,
+        kind: u16,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<crate::IndexRangeEdge, Self::Error> {
+        self.failure.current()?;
+        let (mut found, mut id) = (0, 0);
+        // SAFETY: the checked callback and both input loans live until it returns.
+        let status = unsafe {
+            (self.table.last_in_range.unwrap())(
+                self.table.context,
+                kind,
+                index,
+                SvBytes::borrowed(start),
+                SvBytes::borrowed(end),
+                &mut found,
+                &mut id,
+            )
+        };
+        self.failure.check(status)?;
+        flag(found)
+            .map(|found| if found { crate::IndexRangeEdge::Found(id) } else { crate::IndexRangeEdge::Empty })
+            .inspect_err(|source| self.failure.remember(source))
+    }
     type Error = CoreExecutionError;
     fn ref_tx_time_ns_raw(&self) -> Result<u64, ReferenceTimeUnavailable> {
         self.scalar(self.table.time_ns.unwrap()).map_err(|source| {
@@ -185,9 +308,74 @@ impl TxReadContext for PluginTx<'_> {
         };
         result.inspect_err(|source| self.failure.remember(source))
     }
+    fn scan_index_prefix_capped_raw(
+        &self,
+        kind: u16,
+        index_id: u8,
+        prefix: &[u8],
+        cap: usize,
+        visit: &mut dyn FnMut(RecordKey),
+    ) -> Result<CanonicalIndexCount, Self::Error> {
+        self.failure.current()?;
+        let scan = self.table.scan_prefix.unwrap();
+        let mut call = KeyCall { kind, visit, count: 0, failure: None };
+        let mut out = SvWalk { tag: 0, reserved: 0, count: 0 };
+        // SAFETY: synchronous shared traversal over a checked callback; the
+        // prefix, visitor and output live until it returns.
+        let status = unsafe {
+            (scan)(
+                self.table.context,
+                kind,
+                index_id,
+                SvBytes::borrowed(prefix),
+                cap as u64,
+                Some(key_visit),
+                (&mut call as *mut KeyCall<'_>).cast(),
+                &mut out,
+            )
+        };
+        let tag = out.tag;
+        call.finish(status, SvWalk { tag: 0, ..out }, &self.failure)?;
+        let result = if out.count > cap as u64 {
+            Err(abi(CoreAbiError::Length { actual: out.count, maximum: cap as u64 }))
+        } else {
+            match tag {
+                0 if out.count < cap as u64 => Ok(CanonicalIndexCount::Exact(out.count as usize)),
+                1 if out.count == cap as u64 => Ok(CanonicalIndexCount::AtLeast(cap)),
+                actual => Err(abi(CoreAbiError::Flag { actual })),
+            }
+        };
+        result.inspect_err(|source| self.failure.remember(source))
+    }
 }
 
 impl TxUniqueKeyContext for PluginTx<'_> {
+    fn with_read_raw_by_unique_key_id<T>(
+        &self,
+        kind: u16,
+        uk_id: u8,
+        uk: &[u8],
+        visit: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Self::Error> {
+        self.failure.current()?;
+        let mut call = ReadCall::new(visit);
+        let mut found = 0;
+        // SAFETY: the checked host lends the row synchronously under its shared
+        // transaction borrow. The input key and visitor state live for the call.
+        let status = unsafe {
+            (self.table.read_uk.unwrap())(
+                self.table.context,
+                kind,
+                uk_id,
+                SvBytes::borrowed(uk),
+                call.callback(),
+                (&mut call as *mut ReadCall<_, T>).cast(),
+                &mut found,
+            )
+        };
+        call.finish(status, found, &self.failure)
+    }
+
     fn resolve_unique_key(&self, kind: u16, uk: &[u8]) -> Result<Option<u64>, Self::Error> {
         self.resolve_unique_key_id(kind, 0, uk)
     }
@@ -238,6 +426,14 @@ impl TxWriteContext for PluginTx<'_> {
         };
         call.finish(status, found, &self.failure)
     }
+    fn __sv_debug(&mut self, line: crate::debug_line::DebugLineFormat<'_>) {
+        // Capture off: no argument is evaluated. The slot sits outside the
+        // call's failure state, which it neither reads nor sets.
+        let Some(debug_log) = self.table.debug_log else { return };
+        let line = crate::debug_line::format_line(line);
+        // SAFETY: checked table; the message is lent for this synchronous call.
+        unsafe { debug_log(self.table.context, SvBytes::borrowed(line.text().as_bytes()), line.flags()) }
+    }
     fn delete_raw(&mut self, key: RecordKey) -> Result<bool, Self::Error> {
         self.failure.current()?;
         let mut found = 0;
@@ -246,15 +442,12 @@ impl TxWriteContext for PluginTx<'_> {
         self.failure.check(status)?;
         flag(found).inspect_err(|source| self.failure.remember(source))
     }
-    fn emit_event_raw(&mut self, kind: u16, payload: Vec<u8>) {
-        if self.failure.current().is_err() {
-            return;
-        }
+    fn emit_event_raw(&mut self, kind: u16, payload: Vec<u8>) -> Result<(), Self::Error> {
+        self.failure.current()?;
         // SAFETY: the event bytes live for the complete synchronous callback.
         let status = unsafe { (self.table.emit_event.unwrap())(self.table.context, kind, SvBytes::borrowed(&payload)) };
-        if let Err(source) = self.failure.check(status) {
-            self.failure.remember(&source);
-        }
+        // The call must fail even if the handler ignores the returned refusal.
+        self.failure.check(status).inspect_err(|source| self.failure.remember(source))
     }
 }
 impl TxSysIdCreateContext for PluginTx<'_> {
@@ -384,6 +577,5 @@ pub(super) unsafe extern "C" fn key_visit(context: *mut c_void, value: SvKey, fl
     status
 }
 
-#[cfg(test)]
-#[path = "../ut_plugin_v3_tx.rs"]
-pub(super) mod tests;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/core/tx_tests.rs"));

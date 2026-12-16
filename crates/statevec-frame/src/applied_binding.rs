@@ -4,7 +4,7 @@
 use crate::outcome::EntryDigest;
 use crate::{ClientStreamBatchCommitment, ClientStreamBatchError, Digest32};
 
-pub const APPLIED_STREAM_BATCH_BINDING_BYTES: usize = 144;
+pub const APPLIED_STREAM_BATCH_BINDING_BYTES: usize = 136;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppliedStreamBatchBindingError {
@@ -85,12 +85,12 @@ impl AppliedStreamBatchBinding {
     /// interpretation explicitly; an old last-command payload is never padded.
     pub fn encode_v1(self) -> [u8; APPLIED_STREAM_BATCH_BINDING_BYTES] {
         let mut bytes = [0; APPLIED_STREAM_BATCH_BINDING_BYTES];
-        bytes[..56].copy_from_slice(&self.intent.encode_v1());
-        bytes[56..64].copy_from_slice(&self.raft_index.to_le_bytes());
-        bytes[64..72].copy_from_slice(&self.raft_term.to_le_bytes());
-        bytes[72..104].copy_from_slice(&self.entry_digest.bytes());
-        bytes[104..112].copy_from_slice(&self.engine_end_tx_seq.to_le_bytes());
-        bytes[112..144].copy_from_slice(&self.engine_end_chain.bytes());
+        bytes[..48].copy_from_slice(&self.intent.encode_v1());
+        bytes[48..56].copy_from_slice(&self.raft_index.to_le_bytes());
+        bytes[56..64].copy_from_slice(&self.raft_term.to_le_bytes());
+        bytes[64..96].copy_from_slice(&self.entry_digest.bytes());
+        bytes[96..104].copy_from_slice(&self.engine_end_tx_seq.to_le_bytes());
+        bytes[104..136].copy_from_slice(&self.engine_end_chain.bytes());
         bytes
     }
 
@@ -98,15 +98,15 @@ impl AppliedStreamBatchBinding {
     pub fn decode_v1(bytes: &[u8], maximum_commands: usize) -> Result<Self, AppliedStreamBatchBindingError> {
         let bytes: &[u8; APPLIED_STREAM_BATCH_BINDING_BYTES] =
             bytes.try_into().map_err(|_| AppliedStreamBatchBindingError::InvalidLength)?;
-        let intent = ClientStreamBatchCommitment::decode_v1(&bytes[..56], maximum_commands)
+        let intent = ClientStreamBatchCommitment::decode_v1(&bytes[..48], maximum_commands)
             .map_err(|source| AppliedStreamBatchBindingError::Intent { source })?;
         Self::new(
             intent,
-            u64::from_le_bytes(bytes[56..64].try_into().expect("fixed index")),
-            u64::from_le_bytes(bytes[64..72].try_into().expect("fixed term")),
-            EntryDigest::from_untrusted_wire(bytes[72..104].try_into().expect("fixed digest")),
-            u64::from_le_bytes(bytes[104..112].try_into().expect("fixed sequence")),
-            Digest32::new(bytes[112..144].try_into().expect("fixed chain")),
+            u64::from_le_bytes(bytes[48..56].try_into().expect("fixed index")),
+            u64::from_le_bytes(bytes[56..64].try_into().expect("fixed term")),
+            EntryDigest::from_untrusted_wire(bytes[64..96].try_into().expect("fixed digest")),
+            u64::from_le_bytes(bytes[96..104].try_into().expect("fixed sequence")),
+            Digest32::new(bytes[104..136].try_into().expect("fixed chain")),
         )
     }
 }

@@ -1,8 +1,10 @@
+use std::num::{NonZeroU64, NonZeroU128};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use test_case::test_case;
 
+use crate::stream_batch_protocol::{ReplyBinding, Request, RequestContext, StreamPosition};
 use crate::{
     ClientStreamBatch, ClientStreamBatchCommitment, ClientStreamBatchError as Failure, EngineCommandPayload,
     InputRef, PayloadCodec,
@@ -12,7 +14,7 @@ const BYTE_LIMIT: usize = 1024;
 const COMMAND_LIMIT: usize = 4;
 
 fn first(sequence: u64) -> InputRef {
-    InputRef { client_id: 7, stream_id: 9, client_seq: sequence, request_id: None }
+    InputRef { stream_id: 9, client_seq: sequence, request_id: None }
 }
 
 fn payload(bytes: &[u8]) -> EngineCommandPayload {
@@ -32,7 +34,7 @@ fn current_stream_batch_bytes_preserve_whole_original_intent() {
     // An independent fixed wire sample, including a zero-byte second command.
     // The codec validates framing, not whether a runtime accepts that command.
     let expected = [
-        b'S', b'V', b'B', b'A', b'T', b'C', b'H', b'R', 0, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 11, 0, 0, 0, 0,
+        b'S', b'V', b'B', b'A', b'T', b'C', b'H', b'R', 0, 0, 1, 0, 9, 0, 0, 0, 11, 0, 0, 0, 0,
         0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0xaa, 0xbb, 0, 0, 0, 0,
     ];
     let original = batch();
@@ -47,8 +49,8 @@ fn current_stream_batch_bytes_preserve_whole_original_intent() {
     assert_eq!(borrowed, original.commitment_v1());
     assert_eq!(borrowed.digest().bytes(), <[u8; 32]>::from(Sha256::digest(expected)));
     assert_eq!(
-        (borrowed.client_id(), borrowed.stream_id(), borrowed.first_sequence(), borrowed.count()),
-        (7, 9, 11, 2)
+        (borrowed.stream_id(), borrowed.first_sequence(), borrowed.count()),
+        (9, 11, 2)
     );
 
     let decoded = ClientStreamBatch::decode_v1(&expected, expected.len(), 2).unwrap();
@@ -71,7 +73,7 @@ fn stream_batch_appends_after_an_existing_envelope_without_changing_intent() {
     assert_eq!(original.encoded_len_v1(BYTE_LIMIT, COMMAND_LIMIT).unwrap(), expected.len());
 }
 
-#[test_case(45, COMMAND_LIMIT, Failure::EncodedBytesExceeded { observed: 46, limit: 45 }; "byte_refusal")]
+#[test_case(37, COMMAND_LIMIT, Failure::EncodedBytesExceeded { observed: 38, limit: 37 }; "byte_refusal")]
 #[test_case(BYTE_LIMIT, 1, Failure::InvalidCount { observed: 2, limit: 1 }; "count_refusal")]
 fn stream_batch_append_refusal_preserves_the_destination(byte_limit: usize, command_limit: usize, failure: Failure) {
     let original = batch();
@@ -87,7 +89,7 @@ fn stream_batch_append_refusal_preserves_the_destination(byte_limit: usize, comm
 }
 
 #[test_case(0, Failure::EmptyByteLimit; "zero_byte_limit")]
-#[test_case(45, Failure::EncodedBytesExceeded { observed: 46, limit: 45 }; "one_byte_short")]
+#[test_case(37, Failure::EncodedBytesExceeded { observed: 38, limit: 37 }; "one_byte_short")]
 fn stream_batch_bounds_refuse_the_complete_encoding(limit: usize, expected: Failure) {
     let original = batch();
     let bytes = original.encode_v1(BYTE_LIMIT, COMMAND_LIMIT).unwrap();
@@ -127,8 +129,8 @@ fn stream_batch_count_limit_refuses_without_prefix_encoding(limit: usize) {
 #[derive(Clone, Copy, Debug)]
 enum BadInput {
     Empty,
-    ZeroClient,
-    ZeroStream,
+    AboveBinaryRange,
+    MaximumWireNumber,
     ZeroSequence,
     SequenceOverflow,
     RequestId,
@@ -137,8 +139,8 @@ enum BadInput {
 }
 
 #[test_case(BadInput::Empty; "empty_batch")]
-#[test_case(BadInput::ZeroClient; "zero_client")]
-#[test_case(BadInput::ZeroStream; "zero_stream")]
+#[test_case(BadInput::AboveBinaryRange; "first outside binary range")]
+#[test_case(BadInput::MaximumWireNumber; "maximum wire number")]
 #[test_case(BadInput::ZeroSequence; "zero_sequence")]
 #[test_case(BadInput::SequenceOverflow; "unrepresentable_next_sequence")]
 #[test_case(BadInput::RequestId; "transport_identity")]
@@ -152,12 +154,12 @@ fn invalid_stream_batch_construction_returns_all_original_input(case: BadInput) 
             commands.clear();
             Failure::InvalidCount { observed: 0, limit: COMMAND_LIMIT }
         }
-        BadInput::ZeroClient => {
-            identity.client_id = 0;
+        BadInput::AboveBinaryRange => {
+            identity.stream_id = 128;
             Failure::MissingIdentity
         }
-        BadInput::ZeroStream => {
-            identity.stream_id = 0;
+        BadInput::MaximumWireNumber => {
+            identity.stream_id = u32::MAX;
             Failure::MissingIdentity
         }
         BadInput::ZeroSequence => {
@@ -244,7 +246,7 @@ fn stream_batch_last_representable_next_sequence_roundtrips() {
 #[test_case(u64::MAX; "first_member_has_no_successor")]
 fn encoded_stream_batch_must_have_a_representable_next_sequence(first_sequence: u64) {
     let mut bytes = batch().encode_v1(BYTE_LIMIT, COMMAND_LIMIT).unwrap();
-    bytes[24..32].copy_from_slice(&first_sequence.to_le_bytes());
+    bytes[16..24].copy_from_slice(&first_sequence.to_le_bytes());
     assert_eq!(ClientStreamBatch::decode_v1(&bytes, BYTE_LIMIT, COMMAND_LIMIT), Err(Failure::SequenceOverflow));
 }
 
@@ -266,13 +268,87 @@ fn stream_batch_truncation_and_trailing_bytes_never_decode_a_prefix() {
 #[test_case(0, 0, Failure::InvalidMagic { observed: *b"\0VBATCHR" }; "magic")]
 #[test_case(8, 2, Failure::InvalidReserved { observed: 2 }; "reserved")]
 #[test_case(10, 0, Failure::UnsupportedCodecTag { observed: 0 }; "codec")]
-#[test_case(12, 0, Failure::MissingIdentity; "client")]
-#[test_case(20, 0, Failure::MissingIdentity; "stream")]
-#[test_case(24, 0, Failure::MissingIdentity; "sequence")]
-#[test_case(32, 0, Failure::InvalidCount { observed: 0, limit: COMMAND_LIMIT }; "count")]
-#[test_case(42, 1, Failure::InvalidLength; "later_payload_length")]
+#[test_case(12, 128, Failure::MissingIdentity; "first stream outside binary range")]
+#[test_case(15, 255, Failure::MissingIdentity; "high stream byte")]
+#[test_case(16, 0, Failure::MissingIdentity; "sequence")]
+#[test_case(24, 0, Failure::InvalidCount { observed: 0, limit: COMMAND_LIMIT }; "count")]
+#[test_case(34, 1, Failure::InvalidLength; "later_payload_length")]
 fn stream_batch_rejects_invalid_complete_frames(offset: usize, replacement: u8, expected: Failure) {
     let mut bytes = batch().encode_v1(BYTE_LIMIT, COMMAND_LIMIT).unwrap();
     bytes[offset] = replacement;
     assert_eq!(ClientStreamBatch::decode_v1(&bytes, BYTE_LIMIT, COMMAND_LIMIT), Err(expected));
+}
+
+#[test_case(0; "operator")]
+#[test_case(127; "last business stream")]
+fn boundary_stream_numbers_roundtrip_in_intent_and_commitment(stream_id: u32) {
+    let input = InputRef { stream_id, ..first(1) };
+    let batch = ClientStreamBatch::try_new(input, vec![payload(&[1])], BYTE_LIMIT, 1).unwrap();
+    let wire = batch.encode_v1(BYTE_LIMIT, 1).unwrap();
+    assert_eq!(ClientStreamBatch::decode_v1(&wire, BYTE_LIMIT, 1).unwrap(), batch);
+    let commitment = batch.commitment_v1();
+    let mut wire = commitment.encode_v1();
+    assert_eq!(ClientStreamBatchCommitment::decode_v1(&wire, 1).unwrap(), commitment);
+    wire[..4].copy_from_slice(&128_u32.to_le_bytes());
+    assert_eq!(ClientStreamBatchCommitment::decode_v1(&wire, 1), Err(Failure::MissingIdentity));
+}
+
+fn submit(batch: ClientStreamBatch) -> Request {
+    let identity = crate::Digest32::new([7; 32]);
+    Request::Submit {
+        context: RequestContext {
+            cluster_identity: identity,
+            genesis_identity: identity,
+            execution_lineage: identity,
+            session_incarnation: NonZeroU128::MIN,
+            request_id: NonZeroU64::MIN,
+        },
+        position: StreamPosition::default(),
+        batch,
+    }
+}
+
+#[test]
+fn one_request_hashes_its_intent_once_across_owner_bindings_and_reply_checks() {
+    // A leader binds one request at entry, after the history scan and at
+    // proposal; its client checks every reply against the same request.
+    let request = submit(batch());
+    let (bindings, traversals) = crate::stream_batch::count_commitment_traversals(|| {
+        let bindings = [(); 3].map(|()| ReplyBinding::for_request(&request));
+        for binding in bindings {
+            binding.check_request(&request).unwrap();
+        }
+        bindings
+    });
+    assert_eq!(traversals, 1, "every later binding reuses the request's first commitment");
+    // The stored value is the commitment an independent traversal computes.
+    let independent = ClientStreamBatchCommitment::try_from_payloads(
+        Some(request.batch().first_input()),
+        request.batch().commands(),
+        BYTE_LIMIT,
+        COMMAND_LIMIT,
+    )
+    .unwrap();
+    assert!(bindings.iter().all(|binding| binding.intent == independent));
+
+    // Another object with the same bytes hashes its own intent once.
+    let (decoded, traversals) = crate::stream_batch::count_commitment_traversals(|| {
+        let encoded = request.batch().encode_v1(BYTE_LIMIT, COMMAND_LIMIT).unwrap();
+        let decoded = ClientStreamBatch::decode_v1(&encoded, BYTE_LIMIT, COMMAND_LIMIT).unwrap();
+        (decoded.commitment_v1(), decoded.commitment_v1(), decoded)
+    });
+    assert_eq!(traversals, 1);
+    assert_eq!((decoded.0, decoded.1), (independent, independent));
+}
+
+#[test]
+fn a_stored_commitment_changes_neither_equality_nor_debug() {
+    let (hashed, fresh) = (batch(), batch());
+    hashed.commitment_v1();
+    assert_eq!(hashed, fresh);
+    assert_eq!(format!("{hashed:?}"), format!("{fresh:?}"));
+    assert_ne!(
+        hashed,
+        ClientStreamBatch::try_new(first(12), vec![payload(&[0xaa])], BYTE_LIMIT, COMMAND_LIMIT).unwrap()
+    );
 }

@@ -72,8 +72,8 @@ fn names_are_exact_and_offsets_are_not_genesis_sentinels() {
 }
 
 const PROPERTIES: &str = concat!(
-    "format=statevec.consume-offset\n",
-    "version=1\n",
+    "format_type=statevec.consume-offset\n",
+    "format_version=1\n",
     "cluster_id=abababababababababababababababababababababababababababababababab\n",
     "projector_id=history\n",
     "raft_term=7\n",
@@ -85,7 +85,10 @@ fn properties_have_independent_golden_bytes_and_accept_reordered_fields() {
     let value = ConsumeOffset { raft_term: 7, raft_index: 42, ..offset("history") };
     assert_eq!(value.encode_properties().unwrap(), PROPERTIES.as_bytes());
     assert_eq!(ConsumeOffset::decode_properties(PROPERTIES.as_bytes()), Ok(value.clone()));
-    let reordered = format!("format=statevec.consume-offset\nversion=1\nraft_index=42\nraft_term=7\nprojector_id=history\ncluster_id={}\n", value.cluster_id);
+    let reordered = format!(
+        "format_type=statevec.consume-offset\nformat_version=1\nraft_index=42\nraft_term=7\nprojector_id=history\ncluster_id={}\n",
+        value.cluster_id
+    );
     assert_eq!(ConsumeOffset::decode_properties(reordered.as_bytes()), Ok(value));
 }
 
@@ -148,14 +151,27 @@ fn decoded_fields_keep_identity_validation_and_reject_legacy_json() {
         let bytes = PROPERTIES.replace(from, to);
         assert_eq!(ConsumeOffset::decode_properties(bytes.as_bytes()), Err(expected));
     }
-    let prefix = b"format=statevec.consume-offset\nversion=1\n";
-    assert_eq!(ConsumeOffset::decode_properties(&[prefix.as_slice(), &[255]].concat()),
-        Err(ConsumeOffsetError::Utf8 { valid_up_to: prefix.len() }));
-    assert_eq!(ConsumeOffset::decode_properties(&[b"format=statevec.consume-offset\nversion=2\n".as_slice(), &[255]].concat()),
-        Err(ConsumeOffsetError::VersionUnsupported { observed: 2 }));
-    assert_eq!(ConsumeOffset::decode_properties(&PROPERTIES.as_bytes()[prefix.len()..]), Err(ConsumeOffsetError::FormatUnsupported));
+    let prefix = b"format_type=statevec.consume-offset\nformat_version=1\n";
+    assert_eq!(
+        ConsumeOffset::decode_properties(&[prefix.as_slice(), &[255]].concat()),
+        Err(ConsumeOffsetError::Utf8 { valid_up_to: prefix.len() })
+    );
+    assert_eq!(
+        ConsumeOffset::decode_properties(
+            &[b"format_type=statevec.consume-offset\nformat_version=2\n".as_slice(), &[255]].concat()
+        ),
+        Err(ConsumeOffsetError::VersionUnsupported { observed: 2 })
+    );
+    assert_eq!(
+        ConsumeOffset::decode_properties(&PROPERTIES.as_bytes()[prefix.len()..]),
+        Err(ConsumeOffsetError::FormatUnsupported)
+    );
     let bom = format!("\u{feff}{PROPERTIES}");
     assert_eq!(ConsumeOffset::decode_properties(bom.as_bytes()), Err(ConsumeOffsetError::FormatUnsupported));
+    let renamed = PROPERTIES
+        .replacen("format_type=", "format=", 1)
+        .replacen("format_version=", "version=", 1);
+    assert_eq!(ConsumeOffset::decode_properties(renamed.as_bytes()), Err(ConsumeOffsetError::RenamedEnvelope));
     for json in [r#"["cluster","history",7,42]"#, r#"{"cluster_id":"cluster","projector_id":"history","raft_term":7,"raft_index":42}"#] {
         assert_eq!(ConsumeOffset::decode_properties(json.as_bytes()), Err(ConsumeOffsetError::FormatUnsupported));
     }

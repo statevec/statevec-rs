@@ -20,12 +20,6 @@ pub mod registry;
 /// Canonical validation of reserved record spans.
 #[doc(hidden)]
 pub mod reserved_bytes;
-/// Immutable core-runtime release identity.
-#[doc(hidden)]
-pub mod runtime_release;
-/// Engine-owned system schema metadata framing.
-#[doc(hidden)]
-pub mod system_schema_metadata;
 #[cfg(test)]
 mod ut_idl;
 #[cfg(test)]
@@ -34,17 +28,18 @@ mod ut_idl_limits;
 mod ut_model;
 #[cfg(test)]
 mod ut_registry;
+#[cfg(test)]
+mod ut_schedule;
 
 /// Public record types grouped by domain.
 pub mod record {
     pub use crate::model::{
         AccessError, CanonicalIndexDefinition, Decimal, DecimalParseError, DecimalRounding, EnumDecodeError,
-        EnumDefinition, EnumU8, EnumVariantDefinition, FieldDefinition, FieldType, FixedBytes,
-        GeneratedRecordAccess, KeyBuilder, KeyBytes, KeyEncodeFn, MAX_CANONICAL_INDEX_FIELDS,
-        MAX_CANONICAL_INDEX_KEY_BYTES, MAX_CANONICAL_INDEXES_PER_RECORD, MAX_DECIMAL_SCALE,
-        MAX_UNIQUE_KEYS_PER_RECORD, RECORD_HEADER_SIZE, RecordDefinition, RecordKey, RecordKind, RecordSchema,
-        SemanticTag, SemanticTagParseError, SysId, TxSeq, UniqueKeyBytes, UniqueKeyCodec, UniqueKeyDefinition,
-        Version,
+        EnumDefinition, EnumU8, EnumVariantDefinition, FieldDefinition, FieldType, FixedBytes, GeneratedRecordAccess,
+        KeyBuilder, KeyBytes, KeyEncodeFn, MAX_CANONICAL_INDEX_FIELDS, MAX_CANONICAL_INDEX_KEY_BYTES,
+        MAX_CANONICAL_INDEXES_PER_RECORD, MAX_DECIMAL_SCALE, MAX_DUE_AT_MS, MAX_UNIQUE_KEYS_PER_RECORD,
+        RECORD_HEADER_SIZE, RecordDefinition, RecordKey, RecordKind, RecordSchema, ScheduleDefinition, SemanticTag,
+        SemanticTagParseError, SysId, TxSeq, UniqueKeyBytes, UniqueKeyCodec, UniqueKeyDefinition, Version,
     };
     #[doc(hidden)]
     pub use crate::model::{
@@ -66,7 +61,7 @@ pub mod command {
     };
     #[doc(hidden)]
     pub use crate::model::{
-        INVALID_KIND, RepeatedCompatibilityError, SYSTEM_KIND_MAX, SYSTEM_KIND_MIN, SYSTEM_LIFECYCLE_COMMAND_KIND,
+        INVALID_KIND, RECOVERY_MARKER_COMMAND_KIND, RepeatedCompatibilityError, SYSTEM_KIND_MAX, SYSTEM_KIND_MIN, SYSTEM_LIFECYCLE_COMMAND_KIND,
         SYSTEM_RUNTIME_MANIFEST_CUTOVER_COMMAND_KIND, SYSTEM_SCHEMA_CUTOVER_COMMAND_KIND,
         SemanticCompatibilityError, USER_KIND_MAX, USER_KIND_MIN, read_repeated_scalar, read_var_bytes,
         validate_repeated_payload_compat, validate_repeated_scalar, validate_semantic_compat,
@@ -83,7 +78,7 @@ pub mod event {
     };
     #[doc(hidden)]
     pub use crate::model::{
-        INVALID_KIND, RepeatedCompatibilityError, SYSTEM_KIND_MAX, SYSTEM_KIND_MIN,
+        INVALID_KIND, RECOVERY_MARKER_COMMAND_KIND, RepeatedCompatibilityError, SYSTEM_KIND_MAX, SYSTEM_KIND_MIN,
         SYSTEM_RUNTIME_MANIFEST_CUTOVER_EVENT_KIND, SYSTEM_SCHEMA_CUTOVER_EVENT_KIND, SemanticCompatibilityError,
         USER_KIND_MAX, USER_KIND_MIN, read_repeated_scalar, validate_repeated_payload_compat,
         validate_repeated_scalar, validate_semantic_compat, write_repeated_scalar,
@@ -93,7 +88,9 @@ pub mod event {
 pub use model::*;
 
 /// Stable schema identity and registry types.
-pub use registry::{RecordValueError, SchemaFingerprint, SchemaIdentity, SchemaRegistry};
+pub use registry::{
+    RecordValueError, ScheduleBinding, ScheduleBindingError, SchemaFingerprint, SchemaIdentity, SchemaRegistry,
+};
 #[doc(hidden)]
 pub use registry::CommandPayloadValidator;
 #[doc(inline)]
@@ -102,11 +99,3 @@ pub use reserved_bytes::{EngineSchemaInvariantProfile, RecordLayoutError, Reserv
 pub use reserved_bytes::{ZeroSpan, validate_reserved_bytes_zero};
 #[cfg(test)]
 mod ut_unused_bytes;
-#[doc(hidden)]
-pub use runtime_release::CoreRuntimeReleaseId;
-#[doc(hidden)]
-pub use system_schema_metadata::{
-    SYSTEM_SCHEMA_ENCODING_CANONICAL_JSON, SYSTEM_SCHEMA_ENCODING_CANONICAL_JSON_NAME, SYSTEM_SCHEMA_METADATA_MAGIC,
-    SystemSchemaMetadata, SystemSchemaMetadataError, encode_system_schema_metadata,
-    encode_system_schema_metadata_with_runtime_manifest, parse_system_schema_metadata,
-};

@@ -1,5 +1,5 @@
 //! A stateful Core example with double-entry deposits/transfers and a
-//! configured exposure rule. Build: cargo build -p statevec --example core_bank.
+//! configured exposure rule. Build with `tools/sv-core-check/sv-core-build -p statevec --example core_bank`.
 //! This has its own schema/revision; it is not an upgrade of another Bank demo.
 use statevec::api::plugin::*;
 use statevec::prelude::*;

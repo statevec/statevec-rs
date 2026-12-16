@@ -43,7 +43,7 @@ pub use state::{SnapshotInfo, SnapshotRead, SnapshotReader, SnapshotRecordView};
 pub use transport::DeliveryLimits;
 pub use views::{EventView, RaftEntryView, RecordDeltaView, TxView};
 
-#[cfg(test)]
+#[cfg(all(test, statevec_internal_tests))]
 use completion::decode_observation;
 pub use failure::*;
 pub use statevec_api::plugin::{ConfigureError, HostError, ResourceError, SvStatus};
@@ -60,15 +60,5 @@ pub mod host {
     pub use super::transport::ControlReply;
 }
 
-#[cfg(test)]
-#[path = "ut_projector_export.rs"]
-mod export_tests;
-#[cfg(test)]
-#[path = "ut_projector_io.rs"]
-mod io_tests;
-#[cfg(test)]
-#[path = "ut_projector_poll.rs"]
-mod poll_tests;
-#[cfg(test)]
-#[path = "ut_plugin_v2.rs"]
-mod tests;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/projector/plugin_tests.rs"));

@@ -21,6 +21,7 @@ pub mod __private {
     pub use statevec_model as model;
 }
 
+pub use statevec_api::sv_debug;
 pub use statevec_api::{
     BusinessInvariantReadContext, BusinessRejectCode, CanonicalIndexCount, InvariantReadContextExt,
     ReferenceTimeUnavailable, RuntimeCommandEnvelope, RuntimeCommandRef,
@@ -45,8 +46,10 @@ pub mod event {
     pub use statevec_model::event::GeneratedEventAccess;
 }
 
-/// Common imports for StateVec domain crates.
+/// Common imports for authoring business commands, records and events.
+/// Handwritten schema descriptors remain available by name from `statevec`.
 pub mod prelude {
+    pub use statevec_api::sv_debug;
     pub use statevec_api::{
         BusinessInvariantReadContext, BusinessRejectCode, CanonicalIndexCount, InvariantReadContextExt,
         ReferenceTimeUnavailable, RuntimeCommandEnvelope, RuntimeCommandRef, RuntimeHostContext, RuntimeHostContextExt,
@@ -55,12 +58,10 @@ pub mod prelude {
     };
     pub use statevec_macros::{EnumU8, command, command_dispatch, event, record, schema_module};
     pub use statevec_model::{
-        AccessError, Command, CommandDefinition, CommandSchema, EnumDecodeError, EnumDefinition,
-        EnumU8 as EnumU8Schema, EnumVariantDefinition, Event, EventDefinition, EventFrame, EventSchema,
-        FieldDefinition, FieldType, FixedBytes, GeneratedCommandAccess, GeneratedEventAccess, GeneratedRecordAccess,
-        KeyBuilder, KeyBytes, KeyEncodeFn, MAX_UNIQUE_KEYS_PER_RECORD, PayloadBuildError, PayloadFieldDefinition,
-        RECORD_HEADER_SIZE, RecordDefinition, RecordKey, RecordKind, RecordSchema, SchemaFingerprint, SchemaIdentity,
-        SchemaRegistry, StatevecCommandPayloadBuilder, SysId, TxSeq, UniqueKeyCodec, UniqueKeyBytes, UniqueKeyDefinition,
+        AccessError, Command, CommandSchema, EnumU8 as EnumU8Schema, Event, EventFrame, EventSchema,
+        FixedBytes, GeneratedCommandAccess, GeneratedEventAccess, GeneratedRecordAccess,
+        KeyBuilder, KeyBytes, PayloadBuildError, RecordKey, RecordKind, RecordSchema, SchemaFingerprint, SchemaIdentity,
+        SchemaRegistry, StatevecCommandPayloadBuilder, SysId, TxSeq, UniqueKeyCodec, UniqueKeyBytes,
         Version,
     };
 }

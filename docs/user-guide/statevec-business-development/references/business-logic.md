@@ -139,6 +139,10 @@ it and candidate state through `CandidateRead`.
 
 | Call | Use |
 | --- | --- |
+| `first_index_in_range::<R>(index_id, &start, &end)` | Find the least visible (encoded key, system id) between the inclusive bounds. The Core host accepts at most 64 bytes per bound. Returns `IndexRangeEdge::Found(sys_id)` or `IndexRangeEdge::Empty`. |
+| `last_index_in_range::<R>(index_id, &start, &end)` | Find the greatest visible (encoded key, system id) between the inclusive bounds, including pending writes. The Core host accepts at most 64 bytes per bound. Returns an `IndexRangeEdge`. |
+| `prev_index_key::<R>(index_id, &key)` | Find the greatest visible key strictly below the anchor. Return the encoded key and its largest SysId. |
+| `next_index_key::<R>(index_id, &key)` | Find the least visible key strictly above the anchor. Return the encoded key and its smallest SysId. |
 | `with_read_typed_by_unique_key::<R, _, _, _>(R::unique_key(..), read)` | Read a record by UK 0 |
 | `with_read_typed_by_unique_key_id::<R, _, _, _>(id, uk, read)` | Read by another unique key |
 | `update_typed_by_unique_key::<R, _, _, _>(uk, update)` | Update an existing record |
@@ -149,14 +153,27 @@ it and candidate state through `CandidateRead`.
 | `with_read_typed::<R, _, _>(sys_id, read)` | Read by system id |
 | `update_typed::<R, _, _>(sys_id, update)` | Update by system id |
 | `delete_typed::<R>(sys_id)` | Delete by system id |
-| `emit_typed_event::<E>(payload)` | Emit a generated event |
+| `emit_typed_event::<E>(payload)?` | Emit a generated event and propagate a host refusal to the transaction caller. |
 | `count_index_prefix_capped::<R, _>(id, prefix, cap)` | Count up to a threshold |
+| `scan_index_prefix_capped::<R, _>(id, prefix, cap, visit)` | Visit up to `cap` system ids; `Exact(n)` means all were visited |
+
+Both neighbor methods compare the complete encoded key in the transaction view. The anchor can be absent.
+Both methods skip every row at the anchor key, including pending inserts.
+Use the returned key directly as the anchor to visit the next distinct key.
+A plugin receives `IndexNeighbor::Empty` at the end of the index.
+The native host accepts anchors of up to 64 bytes. A composite key can cross a prefix boundary.
 
 Every by-key call resolves its unique key again. When a handler reads a record
 and later updates or deletes it in the same command, resolve the key once and
 use the system id, which names that record for its whole life; after deletion
 the id names no record. Core plugins (`PluginTx`) and `TestHost` support these
-handles.
+handles. Every Core built with this SDK requires the host's prefix scan,
+first-in-range, last-in-range and neighbor lookups; a host without them
+refuses to load it. Prefix counts, prefix scans, range reads and neighbor reads require a declared
+record kind and canonical index, even for an empty book, a zero cap or a reversed
+range. Each prefix, bound or anchor accepts up to 64 bytes. A valid prefix
+longer than an individual encoded key skips that row. The native engine, plugin
+callbacks and TestHost validate the query before inspecting pending rows.
 
 Read and write calls return typed host errors. Propagate them into your error
 enum. Check an expected duplicate or missing record and return a business
@@ -195,6 +212,62 @@ empty. If the new policy must validate existing rows, read them through
 `MigrationTx`'s source view in `migrate`. Review this explicitly even for a
 rules-only change. See `docs/user-guide/core-plugins.md`.
 
+## Due callbacks
+
+A Core with [schedule tables](schema.md#schedule-tables) declares
+`CoreRuntime::DUE` as `Some(callback)`; it defaults to `None`. The leader
+fires the earliest due row, one row per trigger, as a replicated transaction:
+the engine deletes the row and then calls the callback with `DueRecordRef`,
+whose `data()` holds the row's bytes from before the delete.
+
+```rust
+impl CoreRuntime for Booking {
+    const DUE: Option<DueHook<Self>> = Some(Self::run_due);
+    // other items unchanged
+}
+
+impl Booking {
+    fn run_due(&self, tx: &mut PluginTx<'_>, due: &DueRecordRef<'_>) -> Result<(), CoreTxError> {
+        match due.kind() {
+            HoldExpiry::KIND => release_hold(tx, HoldExpiry::wrap(due.data()).order_id()),
+            _ => unreachable!("the host only dispatches declared schedule tables"),
+        }
+    }
+}
+
+fn release_hold<Tx: TypedTxContext + ?Sized>(tx: &mut Tx, order_id: u64) -> Result<(), BookingError>
+where
+    BookingError: From<Tx::Error>,
+{
+    // Cancel the order and free its seat with the ordinary records API.
+}
+```
+
+- The callback has the determinism rules of a command handler.
+  `tx.ref_tx_time_ns()` is the trigger's reference time, which is at or after
+  the row's deadline on the leader's clock but carries no punctuality
+  promise: a busy or backed-off scheduler fires late, and a fast or slow
+  leader clock moves firing in real time.
+- It may write records, emit events and insert new schedule rows. A row it
+  inserts already due waits for the next trigger. Periodic work is a new
+  one-shot row: `due.due_at_ms()` plus the period keeps a fixed cadence,
+  while the trigger time plus the period drifts.
+- **Do not refuse.** To drop a task, return normally; the row is consumed. To
+  retry later, insert a new row and return normally. A refusal rolls back the
+  delete, keeps the row at the head and stops every later task until a
+  business command cancels or moves it, or the Core is upgraded. Operators
+  see it as a stalled head and an alert. Candidate rules run on the callback's
+  changes as on any transaction.
+- The callback runs on the serial engine. A slow callback delays the business
+  batches that arrive meanwhile, as a slow command would; one that never
+  returns stops the engine.
+- Triggers are paced: the next one starts at least the node's
+  `scheduler_min_interval_ms` (default 100 ms) after the previous one ends,
+  and the wait doubles after refusals in a row up to
+  `scheduler_max_backoff_ms`. A backlog of due rows therefore drains at
+  about one row per interval plus each trigger's own duration; size bursts
+  of rows that fall due together accordingly.
+
 ## Determinism
 
 Use checked arithmetic for input-derived values. Bound variable-length data
@@ -209,6 +282,11 @@ it runs.
 
 Production may invoke handlers during preparation, validation, apply and
 replay. Drive external effects from committed events in a separate consumer.
+
+For diagnosis, `sv_debug!(tx, "...", args)` logs a line on a member whose
+Core debug log is on. Its arguments run only then, so they must be values
+the handler has already read, with no side effects
+([Debug lines](../../core-plugins.md#debug-lines)).
 
 ## Version changes
 

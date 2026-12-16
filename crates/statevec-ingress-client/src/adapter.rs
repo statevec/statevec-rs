@@ -20,12 +20,11 @@ pub(super) fn validate_batch_construction(
     {
         return Err(ClientError::InvalidIdentity);
     }
-    if stream.client_id == 0 || stream.stream_id == 0 || stream.client_seq == 0 || stream.request_id.is_some() {
+    if statevec_frame::StreamId::business(stream.stream_id).is_none() || stream.client_seq == 0 || stream.request_id.is_some() {
         return Err(ClientError::InvalidStream);
     }
     validate_endpoints(endpoints)?;
-    let smallest_request = ingress_api::stream_batch::HEADER_BYTES
-        + ingress_api::stream_batch::CONTEXT_BYTES
+    let smallest_request = statevec_frame::stream_batch_protocol::BATCH_REQUEST_PREFIX_BYTES
         + statevec_frame::CLIENT_STREAM_BATCH_HEADER_BYTES
         + 4;
     // The receive decoder uses the same frame cap as request encoding. Check
@@ -72,15 +71,15 @@ pub(crate) fn validate_endpoints(endpoints: &[(u64, std::net::SocketAddr)]) -> R
 
 pub(super) fn batch_frame_bytes(
     batch: &statevec_frame::ClientStreamBatch,
-    maximum_commands: u32,
-    maximum_frame_bytes: u32,
+    maximum_commands: usize,
+    maximum_frame_bytes: usize,
 ) -> Result<usize, ClientError> {
-    let envelope = ingress_api::stream_batch::HEADER_BYTES + ingress_api::stream_batch::CONTEXT_BYTES;
-    let maximum_intent = (maximum_frame_bytes as usize)
+    let envelope = statevec_frame::stream_batch_protocol::BATCH_REQUEST_PREFIX_BYTES;
+    let maximum_intent = maximum_frame_bytes
         .checked_sub(envelope)
         .ok_or(ClientError::InvalidLimit)?;
     batch
-        .encoded_len_v1(maximum_intent, maximum_commands as usize)
+        .encoded_len_v1(maximum_intent, maximum_commands)
         .map(|length| length + envelope)
         .map_err(|source| ClientError::TooLarge { source })
 }

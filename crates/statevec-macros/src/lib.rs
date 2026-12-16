@@ -39,6 +39,40 @@ pub fn derive_enum_u8(input: TokenStream) -> TokenStream {
 /// 32 bytes through the runtime's 32 KiB limit.
 /// Optional unique-key metadata can be provided with
 /// `unique_key(id = 0, fields = [field_a, field_b])`.
+///
+/// # Schedule tables
+///
+/// `schedule(index = "due")` makes the record a schedule table. It names one
+/// declared `index(...)` of the record, which must have exactly one `u64`
+/// field: the deadline, in milliseconds since the UNIX epoch on the clock of
+/// the transaction reference time. A trigger's reference time is a `u64` of
+/// nanoseconds, so the latest deadline it can reach is
+/// [`MAX_DUE_AT_MS`](statevec_model::MAX_DUE_AT_MS). An insert or update that
+/// writes a later deadline returns the access error `DeadlineOutOfRange` and
+/// leaves the record unchanged. By convention the field name ends in `_ms`.
+///
+/// A record has at most one binding. The bound index gets no native encoder;
+/// its keys use the standard big-endian encoding, which orders deadlines
+/// numerically on every registry path, including one imported from IDL. The
+/// binding is part of the IDL and of the schema identity.
+///
+/// ```
+/// use statevec::prelude::*;
+///
+/// #[record(kind = 3, record_len = 64,
+///     unique_key(id = 0, fields = [order_id]),
+///     index(id = 0, name = "due", fields = [due_at_ms]),
+///     schedule(index = "due"))]
+/// pub struct OrderDeadline {
+///     #[field(index = 1, immutable = true)]
+///     pub order_id: u64,
+///     #[field(index = 2)]
+///     pub due_at_ms: u64,
+/// }
+///
+/// let schedule = OrderDeadline::definition().schedule.unwrap();
+/// assert_eq!(schedule.index_id, 0);
+/// ```
 #[proc_macro_attribute]
 pub fn record(args: TokenStream, input: TokenStream) -> TokenStream {
     let args_ts: proc_macro2::TokenStream = args.into();

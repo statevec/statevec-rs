@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use statevec_macros::{command, event};
+use statevec::macros::{command, event};
 use statevec_model::command::Command;
 use statevec_model::event::Event;
 use statevec_model::{Decimal, FixedBytes};
@@ -87,73 +87,39 @@ struct OrdersFilled {
     amount: u32,
 }
 
-#[derive(statevec_macros::EnumU8)]
+#[derive(statevec::macros::EnumU8)]
 #[repr(u8)]
 enum FillStatus {
     Accepted = 1,
     Rejected = 2,
 }
 
-#[test]
-fn variable_payload_rejects_every_truncated_prefix_including_the_fixed_tail() {
-    use statevec_model::{AccessError, GeneratedCommandAccess};
-
-    for note in [vec![], vec![7, 8, 9]] {
-        let payload = VarCmd::builder()
-            .set_user_id(42)
-            .set_note(note.clone())
-            .set_amount(17)
-            .build()
-            .unwrap();
-        let access = VarCmdAccess::try_new(&payload).unwrap();
-        assert_eq!((access.user_id(), access.note(), access.amount()), (42, note.as_slice(), 17));
-        for cut in 0..payload.len() {
-            assert!(
-                VarCmdAccess::try_new(&payload[..cut]).is_err(),
-                "variable payload accepted cut {cut}/{}",
-                payload.len()
-            );
-        }
-        let cut = payload.len() - 1;
-        assert_eq!(
-            VarCmdAccess::try_new(&payload[..cut]).err(),
-            Some(AccessError { required: payload.len(), actual: cut })
-        );
-    }
-}
-
-#[test]
-fn repeated_payload_rejects_every_truncated_prefix_including_the_fixed_tail() {
-    use statevec_model::{AccessError, GeneratedEventAccess};
-
-    for ids in [vec![], vec![11, 12, 13]] {
-        let payload = OrdersFilled::builder()
-            .set_order_ids(ids.clone())
-            .set_amount(17)
-            .build()
-            .unwrap();
-        let access = OrdersFilledAccess::try_new(&payload).unwrap();
-        assert_eq!(access.order_ids().iter().collect::<Vec<_>>(), ids);
-        assert_eq!(access.amount(), 17);
-        for cut in 0..payload.len() {
-            assert!(
-                OrdersFilledAccess::try_new(&payload[..cut]).is_err(),
-                "repeated payload accepted cut {cut}/{}",
-                payload.len()
-            );
-        }
-        let cut = payload.len() - 1;
-        assert_eq!(
-            OrdersFilledAccess::try_new(&payload[..cut]).err(),
-            Some(AccessError { required: payload.len(), actual: cut })
-        );
-    }
-}
-
 #[event(kind = 23)]
 struct StatusBatch {
     #[field(index = 1, repeated, max = 3, enum_u8)]
     statuses: Vec<FillStatus>,
+}
+
+#[event(kind = 24)]
+struct TwoBatches {
+    #[field(index = 1, repeated, max = 2)]
+    ids: Vec<u16>,
+    #[field(index = 2, repeated, max = 3, enum_u8)]
+    statuses: Vec<FillStatus>,
+    #[field(index = 3)]
+    sequence: u8,
+}
+
+#[test]
+fn repeated_getters_keep_the_correct_validated_view_and_tail() {
+    let mut data = [1, 0, 42, 0, 2, 0, 1, 2, 9];
+    let access = TwoBatchesAccess::try_new(&data).unwrap();
+    assert_eq!(access.statuses().get(1), FillStatus::Rejected);
+    assert_eq!(access.ids().get(0), 42);
+    assert_eq!(access.statuses().get(0), FillStatus::Accepted);
+    assert_eq!(access.sequence(), 9);
+    data[7] = 99;
+    assert!(TwoBatchesAccess::try_new(&data).is_err());
 }
 
 #[test]
@@ -392,6 +358,33 @@ fn test_repeated_enum_event_rejects_unknown_variant_in_try_new() {
 
     let raw = [2u8, 0, 1, 99];
     assert!(StatusBatchAccess::try_new(&raw).is_err());
+    let error = statevec::model::event::read_repeated_scalar::<FillStatus>(&raw, 0).unwrap_err();
+    assert_eq!(error, statevec::AccessError { required: 0, actual: 99 });
+}
+
+#[test]
+fn repeated_reader_rejects_invalid_fixed_bytes_before_returning_a_view() {
+    use statevec::model::event::{read_repeated_scalar, validate_repeated_scalar};
+
+    let raw = [1, 0, 2, 0, b'A'];
+    let error = read_repeated_scalar::<FixedBytes<1>>(&raw, 0).unwrap_err();
+    assert_eq!(error, statevec::AccessError { required: 2, actual: 1 });
+    assert_eq!(validate_repeated_scalar::<FixedBytes<1>>(&raw, 0, 1), Err(error));
+    assert_eq!(
+        validate_repeated_scalar::<FixedBytes<1>>(&raw, 0, 0),
+        Err(statevec::AccessError { required: 0, actual: 1 })
+    );
+}
+
+#[test]
+fn repeated_reader_preserves_field_boundaries_and_element_order() {
+    use statevec::model::event::read_repeated_scalar;
+
+    let raw = [9, 2, 0, 1, 0, b'A', 1, 0, b'B', 7];
+    let (view, end) = read_repeated_scalar::<FixedBytes<1>>(&raw, 1).unwrap();
+    assert_eq!(end, 9);
+    assert_eq!(view.get(1).as_slice(), b"B");
+    assert_eq!(view.iter().map(|v| v.as_slice()[0]).collect::<Vec<_>>(), b"AB");
 }
 
 #[test]

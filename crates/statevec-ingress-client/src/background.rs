@@ -11,10 +11,10 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Physical wake-error observation ceiling, not a request/retry timeout.
 const WAIT_CEILING: Duration = Duration::from_millis(250);
@@ -91,6 +91,7 @@ pub type ReadBackground = Background<IngressReadOwner>;
 #[must_use = "retain the session, or shutdown to recover its terminal custody"]
 pub struct Background<O: Presented> {
     client: Arc<Mutex<O>>,
+    changed: Arc<Condvar>,
     thread: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -98,11 +99,11 @@ pub struct Background<O: Presented> {
     error: Arc<Mutex<Option<ClientError>>>,
     waiter: Arc<Mutex<Option<Waker>>>,
     // Scheduling cut only: the real worker still owns Stop and completion.
-    #[cfg(test)]
-    pub(crate) after_empty: Option<Box<dyn FnOnce(&AtomicBool) + Send>>,
-    #[cfg(test)]
-    pub(crate) after_no_error: Option<Box<dyn FnOnce(&AtomicBool) + Send>>,
-    #[cfg(test)]
+    #[cfg(all(test, statevec_internal_tests))]
+    pub(crate) after_empty: Option<Box<dyn FnOnce(&Self) + Send>>,
+    #[cfg(all(test, statevec_internal_tests))]
+    pub(crate) after_no_error: Option<Box<dyn FnOnce(&Self) + Send>>,
+    #[cfg(all(test, statevec_internal_tests))]
     pub(crate) on_contention: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -146,6 +147,8 @@ impl<O: Presented> Background<O> {
             return Err((cause, client));
         }
         let client = Arc::new(Mutex::new(client));
+        let changed = Arc::new(Condvar::new());
+        let changed_by_driver = Arc::clone(&changed);
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
@@ -209,6 +212,7 @@ impl<O: Presented> Background<O> {
                         let stopped = client.session_stopped();
                         (runnable, timeout, stopped && driver.is_quiescent())
                     };
+                    changed_by_driver.notify_all();
                     wake_waiter(&waiting, &errors);
                     if stopped {
                         break;
@@ -241,23 +245,30 @@ impl<O: Presented> Background<O> {
                 }));
             }
             drop(driver);
-            done.store(true, Ordering::Release);
+            {
+                // The final observation participates in the same mutex/condvar
+                // protocol as an owner turn, including when the owner is poisoned.
+                let _guard = lock(&owned);
+                done.store(true, Ordering::Release);
+                changed_by_driver.notify_all();
+            }
             wake_waiter(&waiting, &errors);
         });
         match spawned {
             Ok(thread) => Ok(Self {
                 client,
+                changed,
                 thread: Some(thread),
                 stop,
                 finished,
                 notify,
                 error,
                 waiter,
-                #[cfg(test)]
+                #[cfg(all(test, statevec_internal_tests))]
                 after_empty: None,
-                #[cfg(test)]
+                #[cfg(all(test, statevec_internal_tests))]
                 after_no_error: None,
-                #[cfg(test)]
+                #[cfg(all(test, statevec_internal_tests))]
                 on_contention: None,
             }),
             Err(source) => Err((ClientError::DriverSpawn { source }, unwrap_client(client))),
@@ -277,9 +288,14 @@ impl<O: Presented> Background<O> {
         Ok(event)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, statevec_internal_tests))]
     pub(crate) fn driver_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, statevec_internal_tests))]
+    pub(crate) fn driver_thread_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     fn poll_async_event(&self) -> Poll<Result<Option<O::Event>, ClientError>> {
@@ -330,14 +346,14 @@ impl<O: Presented> Background<O> {
             let result = match self.poll_async_event() {
                 Poll::Ready(Ok(Some(event))) => Some(Ok(Some(event))),
                 Poll::Ready(Ok(None)) => {
-                    #[cfg(test)]
+                    #[cfg(all(test, statevec_internal_tests))]
                     if let Some(cut) = self.after_empty.take() {
-                        cut(&self.finished);
+                        cut(self);
                     }
                     self.take_presentation_error().map(Err).or_else(|| {
-                        #[cfg(test)]
+                        #[cfg(all(test, statevec_internal_tests))]
                         if let Some(cut) = self.after_no_error.take() {
-                            cut(&self.finished);
+                            cut(self);
                         }
                         if !self.finished.load(Ordering::Acquire) {
                             return None;
@@ -397,11 +413,44 @@ impl<O: Presented> Background<O> {
         Ok((unwrap_client(client), error))
     }
 
+    /// Block until an owner event or the absolute deadline. A timeout leaves
+    /// the original pending. Once all events are drained a stopped session
+    /// returns `Stopped`.
+    pub fn wait_event_until(&self, deadline: Instant) -> Result<Option<O::Event>, ClientError> {
+        let Some((guard, event)) = self.wait_owner_until(self.client()?, deadline, O::take_event)? else {
+            return Ok(None);
+        };
+        drop(guard);
+        self.wake();
+        Ok(Some(event))
+    }
+
+    fn wait_owner_until<'a, R>(
+        &self,
+        mut owner: MutexGuard<'a, O>,
+        deadline: Instant,
+        mut observe: impl FnMut(&mut O) -> Option<R>,
+    ) -> Result<Option<(MutexGuard<'a, O>, R)>, ClientError> {
+        loop {
+            if let Some(value) = observe(&mut owner) {
+                return Ok(Some((owner, value)));
+            }
+            if self.finished.load(Ordering::Acquire) {
+                return Err(self.take_presentation_error().unwrap_or(ClientError::Stopped));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            owner = self.changed.wait_timeout(owner, remaining).map_err(|_| ClientError::DriverPanicked)?.0;
+        }
+    }
+
     fn client(&self) -> Result<MutexGuard<'_, O>, ClientError> {
         match self.client.try_lock() {
             Ok(client) => Ok(client),
             Err(std::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
+                #[cfg(all(test, statevec_internal_tests))]
                 if let Some(cut) = &self.on_contention {
                     cut();
                 }
@@ -432,6 +481,80 @@ impl<O: Presented> Background<O> {
 }
 
 impl Background<BatchClient> {
+    /// Open a writer using the SDK's system clock and TCP driver.
+    pub fn open(settings: crate::BatchClientSettings) -> Result<Self, ClientError> {
+        let owner = BatchClient::bounded(settings, crate::batch_monotonic_now)?;
+        Self::spawn(owner).map_err(|(error, _)| error)
+    }
+
+    /// Reconcile an application-persisted original. A missing or different
+    /// deployment is refused before the worker can open a socket. The caller
+    /// keeps the journal on every path. Failure after spawn joins the worker.
+    pub fn recover(
+        settings: crate::BatchClientSettings,
+        saved_deployment: Option<crate::DeploymentIdentity>,
+        journal: &crate::WriterJournal,
+        committed: Option<EntryBinding>,
+        deadline: Instant,
+    ) -> Result<(Self, BatchHandle), ClientError> {
+        let deployment = settings.identity;
+        if saved_deployment != Some(deployment) {
+            return Err(ClientError::InvalidIdentity);
+        }
+        let session = Self::open(settings)?;
+        let handle = session.resume_journal(deployment, journal, committed, deadline)?;
+        Ok((session, handle))
+    }
+
+    fn connected_until<'a>(
+        &self, owner: MutexGuard<'a, BatchClient>, deadline: Instant,
+    ) -> Result<MutexGuard<'a, BatchClient>, ClientError> {
+        let ready = self.wait_owner_until(owner, deadline, |client| {
+            let ClientStatus::Batch { connected, stopped, .. } = client.status();
+            (connected || stopped).then_some(stopped)
+        })?;
+        let (owner, stopped) = ready.ok_or(ClientError::AdmissionDeadlineExpired)?;
+        if stopped {
+            return Err(ClientError::Stopped);
+        }
+        if Instant::now() >= deadline {
+            return Err(ClientError::AdmissionDeadlineExpired);
+        }
+        Ok(owner)
+    }
+
+    /// Wait for local connection readiness, then admit the original once.
+    /// Every local refusal gives the caller back its whole batch.
+    pub fn submit_until(
+        &self, batch: ClientStreamBatch, deadline: Instant,
+    ) -> Result<BatchHandle, BatchRefused> {
+        let mut owner = match self.client().and_then(|owner| self.connected_until(owner, deadline)) {
+            Ok(owner) => owner,
+            Err(reason) => return Err(BatchRefused { reason, batch, committed: None }),
+        };
+        let result = owner.try_submit(batch);
+        drop(owner);
+        self.wake();
+        result
+    }
+
+    /// Reconcile a journal on this open session. Cursor validation and
+    /// admission take place together on the original writer.
+    pub fn resume_journal(
+        &self, deployment: crate::DeploymentIdentity, journal: &crate::WriterJournal,
+        committed: Option<EntryBinding>, deadline: Instant,
+    ) -> Result<BatchHandle, ClientError> {
+        let owner = self.client()?;
+        if owner.deployment() != deployment {
+            return Err(ClientError::InvalidIdentity);
+        }
+        let mut owner = self.connected_until(owner, deadline)?;
+        let result = journal.resume(&mut owner, committed);
+        drop(owner);
+        self.wake();
+        result
+    }
+
     /// Serializes local owner access, never waits for bytes or a server reply.
     /// The exclusion wait has no hard wall-time bound; physical callbacks must
     /// remain nonblocking and socket readiness waits occur outside this lock.
@@ -446,8 +569,9 @@ impl Background<BatchClient> {
         result
     }
 
-    /// Import the original uncertain intent. As with try_submit, time failure
-    /// stops the session and preserves prior terminal custody for consumption.
+    /// Direct import follows `BatchClient::try_import`. An ordinary batch
+    /// without a supplied commitment starts with Submit. Time failure stops
+    /// the session and preserves its prior terminal for consumption.
     pub fn try_import(
         &self,
         batch: ClientStreamBatch,
@@ -460,9 +584,40 @@ impl Background<BatchClient> {
         self.wake();
         result
     }
+
+    /// The writer's cursor, as `BatchClient::cursor`, after the terminals
+    /// consumed so far.
+    pub fn cursor(&self) -> Result<crate::StreamCursor, ClientError> {
+        Ok(self.client()?.cursor())
+    }
 }
 
 impl Background<IngressReadOwner> {
+    /// Open a reader using the SDK's system clock and TCP driver.
+    pub fn open(settings: crate::ReadClientSettings) -> Result<Self, ClientError> {
+        let owner = IngressReadOwner::bounded(settings, crate::batch_monotonic_now)?;
+        Self::spawn(owner).map_err(|(error, _)| error)
+    }
+
+    /// Read keys in order. An optional receipt requires this read, including
+    /// an independent read, to observe at least that transaction sequence.
+    pub fn read_keys(
+        &self, keys: Vec<crate::ReadKey>, after: Option<&crate::SubmitReceipt<'_>>, timeout_millis: u64,
+    ) -> Result<ReadHandle, ReadRefused> {
+        let query = ReadQuery { keys, min_applied_tx_seq: after.map(crate::SubmitReceipt::applied_tx_seq) };
+        let mut owner = match self.client() {
+            Ok(owner) => owner,
+            Err(reason) => return Err(ReadRefused { reason, query }),
+        };
+        if after.is_some_and(|receipt| receipt.deployment != owner.deployment()) {
+            return Err(ReadRefused { reason: ClientError::InvalidIdentity, query });
+        }
+        let result = owner.try_read(query, timeout_millis);
+        drop(owner);
+        self.wake();
+        result
+    }
+
     /// Accept one read, as `IngressReadOwner::try_read`, through the same
     /// exclusion lock as the batch presentation's submit.
     pub fn try_read(&self, query: ReadQuery, timeout_millis: u64) -> Result<ReadHandle, ReadRefused> {
@@ -471,6 +626,22 @@ impl Background<IngressReadOwner> {
             Err(reason) => Err(ReadRefused { reason, query }),
         };
         self.wake(); // Acceptance-time expiry can also owe Close after refusal.
+        result
+    }
+
+    /// Start a newly allocated business stream.
+    pub fn try_start_stream(&self, stream_id: u32, timeout_millis: u64) -> Result<ReadHandle, ClientError> {
+        let result = self.client().and_then(|mut client| client.try_start_stream(stream_id, timeout_millis));
+        self.wake();
+        result
+    }
+
+    /// Read a position for journal-loss recovery at or above the requested index.
+    pub fn try_read_recovery_position(
+        &self, stream_id: u32, min_applied: u64, timeout_millis: u64,
+    ) -> Result<ReadHandle, ClientError> {
+        let result = self.client().and_then(|mut client| client.try_read_recovery_position(stream_id, min_applied, timeout_millis));
+        self.wake();
         result
     }
 

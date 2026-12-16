@@ -70,6 +70,8 @@ pub const SYSTEM_RUNTIME_MANIFEST_CUTOVER_COMMAND_KIND: CommandKind = 0xF001;
 /// Engine-owned InitializeCore / UpdateCore command envelope.
 #[doc(hidden)]
 pub const SYSTEM_LIFECYCLE_COMMAND_KIND: CommandKind = 0xF002;
+/// Host-owned writer recovery command.
+pub const RECOVERY_MARKER_COMMAND_KIND: CommandKind = 0xF005;
 /// Reserved future schema/runtime cutover event kind.
 #[doc(hidden)]
 pub const SYSTEM_SCHEMA_CUTOVER_EVENT_KIND: EventKind = 0xF000;
@@ -475,6 +477,37 @@ pub struct CanonicalIndexDefinition {
     pub fields: &'static [&'static str],
 }
 
+/// The largest schedule deadline, in milliseconds since the UNIX epoch.
+///
+/// A trigger's reference time is a `u64` of nanoseconds, so no trigger can
+/// reach a later deadline: `u64::MAX / 1_000_000`, 18_446_744_073_709 ms. A
+/// write of a later deadline into a bound record returns the access error
+/// `DeadlineOutOfRange` and leaves the record unchanged.
+pub const MAX_DUE_AT_MS: u64 = u64::MAX / 1_000_000;
+
+/// The schedule binding of a record type. A record has at most one.
+///
+/// The bound canonical index has exactly one `u64` field, the deadline in
+/// milliseconds since the UNIX epoch, and no native encoder: its keys always
+/// use the standard big-endian encoding, so their byte order is numeric order
+/// on the native path and after an import from IDL alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScheduleDefinition {
+    /// Id of the bound canonical index of the same record.
+    pub index_id: u8,
+}
+
+/// Field index, byte offset and byte length of one fixed-layout record field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FieldLocation {
+    /// Stable field index within the record.
+    pub field_index: u32,
+    /// Byte offset within the record data.
+    pub offset: u32,
+    /// Byte length.
+    pub len: u32,
+}
+
 /// Static definition for one record type.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordDefinition {
@@ -496,6 +529,8 @@ pub struct RecordDefinition {
     /// historical bytes are opaque, need not be zero and cannot be reused by
     /// new fields. Keep the original name, field index, offset and length.
     pub reserved_fields: &'static [FieldDefinition],
+    /// The schedule binding, if this record type is a schedule table.
+    pub schedule: Option<ScheduleDefinition>,
 }
 
 impl RecordDefinition {
@@ -1403,6 +1438,8 @@ pub trait RepeatedElement: Copy + 'static {
     /// Encoded element size in bytes.
     const SIZE: usize;
     /// Reads one encoded element from `buf` at `offset`.
+    /// Return an error for invalid input. Repeated reads of the same bytes
+    /// at the same offset must agree so a validated view can decode lazily.
     fn read_element(buf: &[u8], offset: usize) -> Result<Self, AccessError>;
     /// Appends one encoded element to `buf`.
     fn write_element(buf: &mut Vec<u8>, value: Self);
@@ -1531,11 +1568,22 @@ impl<'a, T: RepeatedElement> RepeatedScalar<'a, T> {
 }
 
 #[inline]
-/// Reads a repeated payload field and returns the view plus next offset.
+/// Checks every element before returning the field view and next offset.
 #[doc(hidden)]
 pub fn read_repeated_scalar<T: RepeatedElement>(
     data: &[u8],
     offset: usize,
+) -> Result<(RepeatedScalar<'_, T>, usize), AccessError> {
+    read_repeated_scalar_bounded::<T>(data, offset, u16::MAX)
+}
+
+#[inline]
+/// Checks the declared maximum before decoding elements for a generated accessor.
+#[doc(hidden)]
+pub fn read_repeated_scalar_bounded<T: RepeatedElement>(
+    data: &[u8],
+    offset: usize,
+    max: u16,
 ) -> Result<(RepeatedScalar<'_, T>, usize), AccessError> {
     let count = read_u16_le(data, offset)? as usize;
     let start = checked_need(offset, 2, data.len())?;
@@ -1544,7 +1592,14 @@ pub fn read_repeated_scalar<T: RepeatedElement>(
         .ok_or(AccessError { required: usize::MAX, actual: data.len() })?;
     let end = checked_need(start, byte_len, data.len())?;
     check_len(data, end)?;
-    Ok((RepeatedScalar { data: &data[start..end], len: count, _marker: std::marker::PhantomData }, end))
+    if count > max as usize {
+        return Err(AccessError { required: max as usize, actual: count });
+    }
+    let elements = &data[start..end];
+    for idx in 0..count {
+        T::read_element(elements, idx * T::SIZE)?;
+    }
+    Ok((RepeatedScalar { data: elements, len: count, _marker: std::marker::PhantomData }, end))
 }
 
 #[inline]
@@ -1555,14 +1610,7 @@ pub fn validate_repeated_scalar<T: RepeatedElement>(
     offset: usize,
     max: u16,
 ) -> Result<usize, AccessError> {
-    let (view, next) = read_repeated_scalar::<T>(data, offset)?;
-    if view.len() > max as usize {
-        return Err(AccessError { required: max as usize, actual: view.len() });
-    }
-    for idx in 0..view.len() {
-        T::read_element(view.data, idx * T::SIZE)?;
-    }
-    Ok(next)
+    read_repeated_scalar_bounded::<T>(data, offset, max).map(|(_, next)| next)
 }
 
 #[inline]

@@ -14,22 +14,32 @@ mod client {
 mod settings;
 pub use settings::{BatchClientSettings, DeploymentIdentity, ReadClientSettings};
 
+mod cursor;
+pub use cursor::{RecoveryPosition, StreamCursor};
+mod writer_journal;
+pub use writer_journal::{MarkerDisplacement, WriterJournal};
+mod submit_receipt;
+pub use submit_receipt::SubmitReceipt;
+pub use statevec_frame::recovery_marker::RecoveryMarker;
+
 #[doc(hidden)]
 pub use client::{
     BATCH_CLIENT_HANDOVER_RETRY_DEFAULT_MS, BATCH_CLIENT_LIFETIME_DEFAULT_MS, BATCH_CLIENT_LIFETIME_MAX_MS,
     BATCH_CLIENT_LIFETIME_MIN_MS, BATCH_CLIENT_MAX_ENDPOINTS, BATCH_CLIENT_MAX_UNAVAILABLE_REPLIES,
     BATCH_CLIENT_OPERATION_DEFAULT_MS, BATCH_CLIENT_OPERATION_MAX_MS, BATCH_CLIENT_OPERATION_MIN_MS,
-    BATCH_CLIENT_RETRY_DEFAULT_MS, BATCH_CLIENT_RETRY_MAX_MS, BATCH_CLIENT_RETRY_MIN_MS, BatchConnectIo, BatchIoWorker,
-    ClientEvent, ClientResult, DrivenClient,
+    BATCH_CLIENT_RETRY_DEFAULT_MS, BATCH_CLIENT_RETRY_MAX_MS, BATCH_CLIENT_RETRY_MIN_MS,
 };
 pub use client::{
-    BatchClient, BatchDriverStep, BatchDriverWorker, BatchEvent, BatchEventResult, BatchHandle, BatchProgress,
-    BatchProgressResult, BatchRefused, BatchRefusedResult, BatchTcpWorker, BatchTerminal, BatchTerminalResult,
-    ClientError, ClientStatus, batch_monotonic_now,
+    BatchEvent, BatchEventResult, BatchHandle, BatchProgress,
+    BatchProgressResult, BatchRefused, BatchRefusedResult, BatchTerminal, BatchTerminalResult,
+    ClientError, ClientStatus, check_batch_size,
 };
 
-#[doc(inline)]
-pub use ingress_api::stream_batch::RouteObservation;
+/// Manual I/O and scheduling for custom transports and deterministic drivers.
+pub mod manual;
+use manual::{BatchClient, BatchConnectIo, BatchDriverStep, BatchDriverWorker, BatchTcpWorker,
+    DrivenClient, IngressReadOwner, RouteDiscoveryCounts, RouteObservation, batch_monotonic_now};
+
 #[doc(inline)]
 pub use statevec_frame::applied_binding::{AppliedStreamBatchBinding, AppliedStreamBatchBindingError};
 #[doc(inline)]
@@ -40,7 +50,7 @@ pub use statevec_frame::outcome::{CommitEvidence, CommitOutcome, EntryDigest, In
 pub use statevec_frame::read_protocol::{ReadLimits, ReadObservationError};
 #[doc(inline)]
 pub use statevec_frame::stream_batch_protocol::{
-    BatchSubmitRefusal, EntryBinding, IngressUnavailableReason, MemberResult, RequestContext,
+    BatchSubmitRefusal, EntryBinding, IngressUnavailableReason, MemberResult, RequestContext, StreamPosition,
 };
 #[doc(inline)]
 pub use statevec_frame::{
@@ -51,9 +61,9 @@ pub use statevec_frame::{
 pub use statevec_model::Command;
 
 /// Protocol and kind in the encoder's finished request.
-fn encoded_wire_tags(bytes: &[u8]) -> Result<(u16, u16), ingress_api::stream_batch::FrameError> {
+fn encoded_wire_tags(bytes: &[u8]) -> Result<(u16, u16), statevec_ingress_api::stream_batch::FrameError> {
     let header = bytes
-        .first_chunk::<{ ingress_api::stream_batch::HEADER_BYTES }>()
+        .first_chunk::<{ statevec_ingress_api::stream_batch::HEADER_BYTES }>()
         .ok_or(statevec_frame::wire::WireError::IncompleteHeader { received: bytes.len() })?;
     Ok((u16::from_le_bytes([header[4], header[5]]), u16::from_le_bytes([header[6], header[7]])))
 }
@@ -63,7 +73,7 @@ fn encoded_wire_tags(bytes: &[u8]) -> Result<(u16, u16), ingress_api::stream_bat
 fn matches_refusal(
     request_id: std::num::NonZeroU64,
     wire_tags: (u16, u16),
-    refusal: ingress_api::stream_batch::IngressRefusal,
+    refusal: statevec_ingress_api::stream_batch::IngressRefusal,
     first_unanswered: Option<std::num::NonZeroU64>,
 ) -> bool {
     wire_tags == (refusal.observed_protocol, refusal.observed_kind)
@@ -86,19 +96,11 @@ pub struct BatchRetryConfig {
     pub retry_millis: u64,
     pub handover_retry_millis: u64,
     pub raft_tick_millis: u64,
-    /// Interval for a bounded round of routing probes after an unanswered write.
+    /// How long a fully written request may go without reply bytes before
+    /// the SDK checks another voter. Each pending batch gets at most four
+    /// checks in total: a reply pauses them, a later silent request resumes
+    /// them, and after the fourth the batch waits for its operation deadline.
     pub routing_poll_millis: u64,
-}
-
-/// Cumulative routing discovery activity of one batch client. Use it to see
-/// how often slow replies start discovery and how often a successor is found.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct RouteDiscoveryCounts {
-    /// Probe connections started after a silent exchange.
-    pub visits: u64,
-    /// Visits that found a writable successor for the pending batch.
-    pub successors: u64,
 }
 
 #[doc(hidden)]
@@ -139,9 +141,9 @@ mod read {
     include!("read_client.rs");
 }
 pub use read::{
-    CLIENT_READ_LIMITS, IngressReadOwner, IngressRefusal, ReadAnswer, ReadEvent, ReadEventResult, ReadFloorResult,
+    CLIENT_READ_LIMITS, IngressRefusal, ReadAnswer, ReadEvent, ReadEventResult, ReadFloorResult,
     ReadHandle, ReadKey, ReadObservation, ReadQuery, ReadRecord, ReadRefusal, ReadRefused, ReadRefusedResult, ReadRole,
-    ReadSession, ReadStatus,
+    ReadSession, ReadStatus, ReplyObservation,
 };
 
 mod typed_record;

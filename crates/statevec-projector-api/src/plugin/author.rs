@@ -15,6 +15,12 @@ use std::path::Path;
 pub enum StartRequest {
     Continuous { offset: Option<crate::ConsumeOffset> },
     LatestState,
+    /// Continuous history from the engine state at `offset`, read once in
+    /// place of the entries up to it; entries follow from `offset + 1`. Only a
+    /// module that declares `ProjectorModule::USES_CONTINUOUS_STATE` may ask
+    /// for it, and it needs an offset: an empty store asks for
+    /// `Continuous { offset: None }`.
+    ContinuousWithState { offset: crate::ConsumeOffset },
 }
 
 #[non_exhaustive]
@@ -103,6 +109,11 @@ pub enum SchemaCompatibility {
 pub trait ProjectorModule: Send + Sync + 'static {
     const SUPPORTED_HISTORY_MODES: SupportedHistoryModes;
     const SCHEMA_COMPATIBILITY: SchemaCompatibility = SchemaCompatibility::Exact;
+    /// Whether this module may ask for `StartRequest::ContinuousWithState`.
+    /// When true, the exporter requires `CONTINUOUS_STATE_CAPABILITY`, so a
+    /// host without it refuses the module at load. When false, prepare
+    /// refuses that request.
+    const USES_CONTINUOUS_STATE: bool = false;
     /// The module's own decoder schema, never a copy of the host's active Core
     /// schema. Generated registry IDL may be retained in a module OnceLock.
     /// The host copies and validates this bounded immutable span at discovery.

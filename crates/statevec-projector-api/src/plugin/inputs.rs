@@ -90,8 +90,12 @@ pub(super) fn startup(raw: &SvProjectorStart) -> Result<(StartupPosition, StartI
     if raw.peer_id == 0 { return Err(A::ZeroPeer); }
     if (raw.raft_index == 0) != (raw.raft_term == 0) { return Err(A::InvalidPosition); }
     let initialization = match (mode(raw.recovery_mode)?, raw.initialization, raw.rebuild_target) {
-        (Mode::Continuous, 0, 0) => StartInstruction::DeliverEntries,
-        (Mode::LatestState, 1, target) if target >= raw.raft_index => StartInstruction::Rebuild { target },
+        (Mode::Continuous, start_initialization::DELIVER_ENTRIES, 0) => StartInstruction::DeliverEntries,
+        (Mode::LatestState, start_initialization::REBUILD, target) if target >= raw.raft_index => StartInstruction::Rebuild { target },
+        // The state is at the requested offset, an applied entry: C <= P.
+        (Mode::Continuous, start_initialization::CONTINUOUS_STATE, target) if target != 0 && target >= raw.raft_index => {
+            StartInstruction::ContinuousState { target }
+        }
         _ => return Err(A::BindingMismatch),
     };
     Ok((StartupPosition {

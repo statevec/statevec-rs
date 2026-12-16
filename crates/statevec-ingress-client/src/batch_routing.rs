@@ -12,7 +12,7 @@ impl BatchClient {
 
     fn handover_hint(
         &mut self,
-        reply: &ingress_api::stream_batch::Reply,
+        reply: &statevec_ingress_api::stream_batch::Reply,
         operation_id: u64,
         query: bool,
         current: bool,

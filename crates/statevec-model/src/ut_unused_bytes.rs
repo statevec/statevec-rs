@@ -37,6 +37,7 @@ const GAP_RECORD: RecordDefinition = RecordDefinition {
         },
     ],
     reserved_fields: &[FieldDefinition { name: "future", field_index: 4, offset: 24, ..ID }],
+    schedule: None,
 };
 
 #[test_case(false; "static registry")]

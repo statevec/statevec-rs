@@ -3,7 +3,8 @@ name: Rust
 on:
   # Releases are exported from the internal repository by release-cut.
   push:
-    branches: ["release/**"]
+    # One v<major>.<minor> branch per release line.
+    branches: ["v[0-9]+.[0-9]+"]
     tags: ["v*"]
   pull_request:
 
@@ -25,3 +26,10 @@ jobs:
       - run: rustup toolchain install 1.91.0 --profile minimal
       - run: cargo +1.91.0 build --manifest-path tests/source-compat/Cargo.toml --locked --bins --examples
       - run: PYTHONPATH=tools/sv-local python3 -m unittest discover -s tools/sv-local/tests -v
+      - name: Install the Core checker toolchain and tools
+        working-directory: tools/sv-core-check
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --profile minimal
+          cargo install --locked cargo-dylint@6.3.2 dylint-link@6.3.2
+      - run: python3 tools/sv-core-check/tests/check_build.py

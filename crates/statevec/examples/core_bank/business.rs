@@ -21,7 +21,9 @@ fn reject(code: u16) -> CoreTxError {
     CoreTxError::Rejected(BusinessRejectCode::new(code).expect("example rejection code"))
 }
 impl Runtime {
-    fn adjust(tx: &mut PluginTx<'_>, id: u64, credit: u64, debit: u64) -> Result<(), CoreTxError> {
+    /// Applies one side of a posting and returns the account's credit and
+    /// debit after it.
+    fn adjust(tx: &mut PluginTx<'_>, id: u64, credit: u64, debit: u64) -> Result<(u64, u64), CoreTxError> {
         let time = tx.ref_tx_time_ns()?;
         let position = tx.tx_seq()?;
         let balances = tx.update_or_create_typed_by_unique_key::<Account, _, _, _, _>(
@@ -59,8 +61,21 @@ impl Runtime {
                 .set_position(position)
                 .build()
                 .expect("fixed fields"),
-        );
+        )?;
+        Ok(balances)
+    }
+    /// `adjust`, then a debug line with the balance it left. The balance
+    /// is the one the update just computed; logging reads nothing more.
+    fn adjust_logged(&self, tx: &mut PluginTx<'_>, id: u64, credit: u64, debit: u64) -> Result<(), CoreTxError> {
+        let (credit, debit) = Self::adjust(tx, id, credit, debit)?;
+        let balance = i128::from(credit) - i128::from(debit);
+        sv_debug!(tx, "account {id} balance {balance} max_balance {}", self.0.max_balance);
         Ok(())
+    }
+    /// The `min_amount` rejection, with its line.
+    fn below_minimum(&self, tx: &mut PluginTx<'_>, amount: u64) -> CoreTxError {
+        sv_debug!(tx, "amount {amount} below min_amount {}", self.0.min_amount);
+        reject(1)
     }
     pub(crate) fn rules(&self, view: &dyn CandidateRead) -> Result<(), CoreTxError> {
         let mut violation = false;
@@ -123,23 +138,27 @@ impl CoreRuntime for Runtime {
         match command.command_kind() {
             Deposit::KIND => {
                 let input = Deposit::wrap(command.payload());
-                if input.account_id() == 0 || input.amount() < self.0.min_amount {
+                if input.account_id() == 0 {
                     return Err(reject(1));
                 }
-                Self::adjust(tx, input.account_id(), input.amount(), 0)?;
-                Self::adjust(tx, 0, 0, input.amount())
+                if input.amount() < self.0.min_amount {
+                    return Err(self.below_minimum(tx, input.amount()));
+                }
+                self.adjust_logged(tx, input.account_id(), input.amount(), 0)?;
+                self.adjust_logged(tx, 0, 0, input.amount())
             }
             Transfer::KIND => {
                 let input = Transfer::wrap(command.payload());
-                if input.from() == 0
-                    || input.to() == 0
-                    || input.from() == input.to()
-                    || input.amount() < self.0.min_amount
-                {
+                if input.from() == 0 || input.to() == 0 || input.from() == input.to() {
                     return Err(reject(1));
                 }
-                Self::adjust(tx, input.from(), 0, input.amount())?;
-                Self::adjust(tx, input.to(), input.amount(), 0)
+                if input.amount() < self.0.min_amount {
+                    return Err(self.below_minimum(tx, input.amount()));
+                }
+                self.adjust_logged(tx, input.from(), 0, input.amount())?;
+                self.adjust_logged(tx, input.to(), input.amount(), 0)?;
+                sv_debug!(tx, "transfer {} from {} to {}", input.amount(), input.from(), input.to());
+                Ok(())
             }
             kind => Err(CoreTxError::Execution(CoreExecutionError::Schema(CoreSchemaError::UnsupportedKind { kind }))),
         }

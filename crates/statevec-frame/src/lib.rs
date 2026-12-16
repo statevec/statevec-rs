@@ -15,15 +15,18 @@
 #[doc(hidden)]
 pub mod applied_binding;
 mod clock;
+mod declaration;
+pub use declaration::{InvalidExecutionRevision, core_declaration};
 #[doc(hidden)]
 pub mod command;
-#[doc(hidden)]
-pub mod lifecycle;
+pub mod recovery_marker;
 #[doc(hidden)]
 pub mod outcome;
 #[doc(hidden)]
 pub mod read_protocol;
 mod stream_batch;
+mod stream_id;
+pub use stream_id::{StreamCount, StreamId};
 #[doc(hidden)]
 pub mod stream_batch_protocol;
 #[doc(hidden)]
@@ -44,6 +47,14 @@ pub use stream_batch::{
     CLIENT_STREAM_BATCH_COMMITMENT_BYTES, CLIENT_STREAM_BATCH_HEADER_BYTES, ClientStreamBatch,
     ClientStreamBatchCommitment, ClientStreamBatchError,
 };
+
+/// Development instrumentation, never enabled by a shipping build: the
+/// non-default `test-support` feature exposes counters for tests elsewhere.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::stream_batch::count_commitment_traversals;
+}
 
 #[cfg(test)]
 mod ut_stream_batch;
@@ -74,15 +85,21 @@ mod payload {
 
     /// Optional ingress stream evidence for an engine input.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct InputRef {
-        /// Auth/control-plane assigned client id.
-        pub client_id: u64,
-        /// Client-owned logical stream id.
+        /// History-local stream number. Zero identifies the operator.
         pub stream_id: u32,
         /// Strict per-stream sequence number.
         pub client_seq: u64,
         /// Optional request identifier.
         pub request_id: Option<String>,
+    }
+
+    impl InputRef {
+        /// Whether this input addresses the reserved operator stream.
+        pub fn is_operator(&self) -> bool {
+            crate::StreamId::new(self.stream_id).is_some_and(crate::StreamId::is_operator)
+        }
     }
 
     /// Engine-local input shape.

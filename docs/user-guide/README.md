@@ -8,8 +8,43 @@ x86-64 (`x86_64`). Supported distributions are Ubuntu 24.04 or later,
 Debian 13 or later, and CentOS Stream 10 or later. Choose the release
 bundle for the node's CPU architecture.
 
+## Obtain and verify the SDK
+
+The matching public Git tag and GitHub Source code downloads contain the SDK,
+guides and examples. The Linux installation archives contain the Node and
+operator tools. For RC2, set `SDK` to a new checkout location and `BUNDLE` to
+the directory containing the verified Node bundle's `artifacts.json`.
+Install `git`, `jq`, and `sha256sum` before running these checks.
+
+```sh
+git clone --branch v1.0.0-rc.2 --single-branch \
+  https://github.com/statevec/statevec-rs.git "$SDK" &&
+test "$(git -C "$SDK" rev-parse 'HEAD^{tree}')" = "$(jq -er .sdk_tree "$BUNDLE/artifacts.json")" &&
+test "$(sha256sum "$SDK/Cargo.lock" | cut -d ' ' -f 1)" = "$(jq -er .sdk_lock "$BUNDLE/artifacts.json")"
+```
+
+For a GitHub source archive, extract it into a clean directory and set
+`SDK` to the root containing `Cargo.toml`. With no existing `.git`, use a
+disposable Git index to reproduce the tree. Preserve executable file modes
+when extracting.
+
+```sh
+git init -q --object-format=sha1 "$SDK" &&
+git -C "$SDK" -c core.autocrlf=false -c core.filemode=true add -f -- . &&
+test "$(git -C "$SDK" write-tree)" = "$(jq -er .sdk_tree "$BUNDLE/artifacts.json")" &&
+test "$(sha256sum "$SDK/Cargo.lock" | cut -d ' ' -f 1)" = "$(jq -er .sdk_lock "$BUNDLE/artifacts.json")"
+```
+
+Compare with the qualified manifest when building from staged inputs. Use the
+signed manifest for a public release. Keep the whole SDK tree for its examples
+and use the [application lockfile procedure](statevec-business-development/references/integration-and-testing.md#dependencies)
+when integrating it into a separate application.
+
+## Guides
+
 | Read | Purpose |
 | --- | --- |
+| [Linux installation](linux-installation.md) | Install the matching node bundle and bootstrap a cluster |
 | [Business development](statevec-business-development/SKILL.md) | Concepts, workflow and rules |
 | [Schema](statevec-business-development/references/schema.md) | Records, payloads, keys and indexes |
 | [Business logic](statevec-business-development/references/business-logic.md) | Handlers, typed errors, rejection codes and determinism |

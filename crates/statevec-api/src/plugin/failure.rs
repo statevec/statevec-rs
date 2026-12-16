@@ -68,6 +68,11 @@ pub enum CoreAccessError {
     SchemaMissing {
         kind: u16,
     },
+    UnknownCanonicalIndex {
+        kind: u16,
+        index: u8,
+    },
+    IndexBoundLength(statevec_model::registry::IndexBoundLength),
     UnknownUniqueKey {
         kind: u16,
         unique_key_id: u8,
@@ -98,5 +103,21 @@ pub enum CoreAccessError {
         unique_key_id: u8,
         sys_id: u64,
         existing_sys_id: u64,
+    },
+    /// An insert or update of a schedule-bound record wrote a deadline above
+    /// [`MAX_DUE_AT_MS`](statevec_model::MAX_DUE_AT_MS), which no trigger's
+    /// reference time can reach. `field_index` is the record's bound deadline
+    /// field and `due_at_ms` the written value. The host checks only the
+    /// written bytes, so replay returns the same error.
+    ///
+    /// The record is unchanged and the transaction continues, as after
+    /// [`UniqueKeyConflict`](Self::UniqueKeyConflict): the Core refuses the
+    /// transaction or writes another deadline. An unbound record accepts any
+    /// `u64` in the same field. Access cause 26, with details
+    /// `[kind | field_index << 16, due_at_ms, 0]`.
+    DeadlineOutOfRange {
+        kind: u16,
+        field_index: u32,
+        due_at_ms: u64,
     },
 }

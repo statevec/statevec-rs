@@ -1,0 +1,5 @@
+error: a record supports at most one schedule(...) binding
+ --> tests/compile_fail/schedule/schedule_twice.rs:9:5
+  |
+9 |     schedule(index = "expiry")
+  |     ^^^^^^^^

@@ -108,10 +108,19 @@ pub(super) fn caught(f: impl FnOnce() -> SvStatus) -> SvStatus {
 #[derive(Default)]
 pub(super) struct CallFailure(Cell<Option<SvStatus>>);
 impl CallFailure {
+    #[inline]
     pub(super) fn current(&self) -> Result<(), CoreExecutionError> {
         self.0.get().map_or(Ok(()), |status| decode(status))
     }
+    #[inline]
     pub(super) fn check(&self, status: SvStatus) -> Result<(), CoreExecutionError> {
+        if status.is_success() {
+            return self.current();
+        }
+        self.check_failure(status)
+    }
+    #[cold]
+    fn check_failure(&self, status: SvStatus) -> Result<(), CoreExecutionError> {
         let result = decode(status);
         if let Err(source) = &result
             && source.must_fail_call()
@@ -163,6 +172,24 @@ pub(super) unsafe fn table<'a, T>(
     kind: u32,
     mandatory: u64,
 ) -> Result<&'a T, CoreAbiError> {
+    // SAFETY: forwarding the caller's readable-header obligation.
+    unsafe { checked_header(raw, kind, mandatory, size_of::<T>() as u64)? };
+    // SAFETY: complete extent/type representation checked; caller promises the
+    // immutable table remains valid for the accepted call, not beyond it.
+    Ok(unsafe { &*raw })
+}
+
+/// Checks a table header whose valid extent may be a prefix of `T`: at least
+/// `minimum` bytes. The caller must not read `T` beyond the accepted extent.
+///
+/// # Safety
+/// `raw` names a readable, aligned header even when the table is incompatible.
+pub(super) unsafe fn checked_header<T>(
+    raw: *const T,
+    kind: u32,
+    mandatory: u64,
+    minimum: u64,
+) -> Result<SvHeader, CoreAbiError> {
     pointer(raw)?;
     // SAFETY: host promises a readable header even for an incompatible table.
     let header = unsafe { raw.cast::<SvHeader>().read() };
@@ -178,9 +205,9 @@ pub(super) unsafe fn table<'a, T>(
             actual: header.kind,
         });
     }
-    if header.table_bytes < size_of::<T>() as u64 {
+    if header.table_bytes < minimum {
         return Err(CoreAbiError::TableSize {
-            expected: size_of::<T>() as u64,
+            expected: minimum,
             actual: header.table_bytes,
         });
     }
@@ -191,9 +218,7 @@ pub(super) unsafe fn table<'a, T>(
             required: unsupported | missing,
         });
     }
-    // SAFETY: complete extent/type representation checked; caller promises the
-    // immutable table remains valid for the accepted call, not beyond it.
-    Ok(unsafe { &*raw })
+    Ok(header)
 }
 
 pub(super) struct ReadCall<F, T> {

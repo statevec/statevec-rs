@@ -1,0 +1,12 @@
+error[E0502]: cannot borrow `*tx` as mutable because it is also borrowed as immutable
+ --> tests/sv_debug/fail/reads_through_tx.rs:4:5
+  |
+4 |     sv_debug!(tx, "{:?}", tx.ref_tx_time_ns());
+  |     ^^^^^^^^^^^^^^^^^^^^^^--^^^^^^^^^^^^^^^^^^
+  |     |                     |
+  |     |                     first borrow occurs due to use of `*tx` in closure
+  |     mutable borrow occurs here
+  |     immutable borrow occurs here
+  |     immutable borrow later used by call
+  |
+  = note: this error originates in the macro `sv_debug` (in Nightly builds, run with -Z macro-backtrace for more info)

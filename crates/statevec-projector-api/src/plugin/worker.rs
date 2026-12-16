@@ -45,6 +45,8 @@ pub(super) unsafe extern "C" fn start<P: PreparedProjector>(prepared: *mut *mut 
         // SAFETY: `pointer(host)` and the size check above admit a full `SvProjectorHost`, lent for this call;
         // `ScopeData::new` validates it and keeps only a copy.
         let scope = match ScopeData::new(unsafe { &*host }, query, context) { Ok(value) => Arc::new(value), Err(cause) => return (&cause).into() };
+        // Bound to this preparation: the instruction must answer its request.
+        if !binding.admits(scope.initialization) { return (&A::BindingMismatch).into(); }
         let mut worker = Box::new(Worker { scope: scope.clone(), join: None });
         let pending = holding.pending.clone();
         // Only an accepted thread can take P. Dropping the closure after a

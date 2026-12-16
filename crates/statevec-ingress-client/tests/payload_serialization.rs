@@ -55,7 +55,7 @@ fn restored_payload_keeps_client_intent_bytes_and_commitment() {
     // Client framing deliberately treats the domain command body as opaque.
     const BYTE_LIMIT: usize = 128;
     const COMMAND_LIMIT: usize = 1;
-    let first = InputRef { client_id: 7, stream_id: 3, client_seq: 11, request_id: None };
+    let first = InputRef { stream_id: 3, client_seq: 11, request_id: None };
     let original = ClientStreamBatch::try_new(
         first.clone(),
         vec![payload(&[0, 127, 128, 255])],

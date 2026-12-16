@@ -62,6 +62,7 @@ static REC_DEF: RecordDefinition = RecordDefinition {
     canonical_indexes: REC_INDEXES,
     fields: REC_FIELDS,
     reserved_fields: &[],
+    schedule: None,
 };
 
 static RESERVED_FIELD: FieldDefinition = FieldDefinition {
@@ -146,6 +147,7 @@ static DECIMAL_REC_DEF: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: DECIMAL_REC_FIELDS,
     reserved_fields: &[],
+    schedule: None,
 };
 
 static DECIMAL_CMD_FIELDS: &[PayloadFieldDefinition] = &[PayloadFieldDefinition {
@@ -186,6 +188,7 @@ static SEMANTIC_REC_DEF: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: SEMANTIC_REC_FIELDS,
     reserved_fields: &[],
+    schedule: None,
 };
 
 static PLAIN_SEMANTIC_REC_FIELDS: &[FieldDefinition] = &[FieldDefinition { semantic: None, ..SEMANTIC_REC_FIELDS[0] }];
@@ -512,6 +515,28 @@ enum IdlRepresentation {
 
 #[test_case::test_case(IdlRepresentation::Display; "display_idl")]
 #[test_case::test_case(IdlRepresentation::Canonical; "canonical_idl")]
+fn idl_enum_declaration_and_reference_round_trip_escaped_name(representation: IdlRepresentation) {
+    const NAME: &str = "Status \"review\"\\local\tβ";
+    static FIELDS: &[PayloadFieldDefinition] =
+        &[CMD_FIELDS[0], PayloadFieldDefinition { enum_type_name: Some(NAME), ..CMD_FIELDS[1] }];
+    let command = CommandDefinition { fields: FIELDS, ..CMD_DEF };
+    let definition = EnumDefinition { name: NAME, ..TEST_ENUM };
+    let registry = SchemaRegistry::new(Version::new(1, 0), &[], &[command], &[], &[definition]);
+    let bytes = match representation {
+        IdlRepresentation::Display => registry.to_idl_json().into_bytes(),
+        IdlRepresentation::Canonical => registry.to_canonical_idl_bytes(),
+    };
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("enum names should serialize as valid JSON");
+    assert_eq!(json["types"][0]["name"], NAME);
+    assert_eq!(json["commands"][0]["fields"][1]["type"]["defined"], NAME);
+
+    let imported = SchemaRegistry::from_idl_bytes_with_limits(&bytes, SchemaIdlLimits::default()).unwrap();
+    assert_eq!(imported.identity(), registry.identity());
+    assert_eq!(imported.to_canonical_idl_bytes(), registry.to_canonical_idl_bytes());
+}
+
+#[test_case::test_case(IdlRepresentation::Display; "display_idl")]
+#[test_case::test_case(IdlRepresentation::Canonical; "canonical_idl")]
 fn bounded_idl_preserves_complete_schema_and_canonical_bytes(representation: IdlRepresentation) {
     let registry = SchemaRegistry::new(
         Version::new(1, 0),
@@ -599,32 +624,4 @@ fn idl_invalid_registration_returns_invalid_schema(pointer: &str, replacement: s
 
     assert!(matches!(result, Err(SchemaIdlError::InvalidSchema(_))), "{pointer}: {result:?}");
     assert_eq!(SchemaRegistry::from_idl_json(&original).unwrap().identity(), registry.identity());
-}
-#[test]
-fn system_metadata_refuses_unknown_prefixes_and_a_changed_idl() {
-    use crate::system_schema_metadata::{self as metadata, SystemSchemaMetadataError as Error};
-
-    let registry = SchemaRegistry::with_records(Version::new(1, 0), &[]);
-    let mut bytes = metadata::encode_system_schema_metadata(&registry);
-    let parsed = metadata::parse_system_schema_metadata(&bytes).unwrap().unwrap();
-    assert_eq!(parsed.canonical_idl, registry.to_canonical_idl_bytes());
-    let logical_end = bytes.len() - size_of::<u64>();
-    bytes[logical_end - 1] ^= 1;
-    assert!(matches!(
-        metadata::parse_system_schema_metadata(&bytes),
-        Err(Error::CanonicalIdlDigestMismatch { .. })
-    ));
-    bytes[4] = 99;
-    assert_eq!(
-        metadata::parse_system_schema_metadata(&bytes[..5]),
-        Err(Error::UnsupportedEncoding { observed: 99 })
-    );
-    assert_eq!(
-        metadata::parse_system_schema_metadata(b"SVSM\x02\x00"),
-        Err(Error::InvalidMagic { observed: *b"SVSM" })
-    );
-    assert_eq!(
-        metadata::parse_system_schema_metadata(b"OLD!"),
-        Err(Error::InvalidMagic { observed: *b"OLD!" })
-    );
 }

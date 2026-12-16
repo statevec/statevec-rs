@@ -3,7 +3,7 @@
 pub use port::{
     BatchConnectIo, BatchDriverStep, BatchDriverWorker, BatchIoWorker, BatchTcpWorker, batch_monotonic_now,
 };
-use ingress_api::stream_batch::IncompleteFrame;
+use statevec_ingress_api::stream_batch::IncompleteFrame;
 use statevec_frame::applied_binding::AppliedStreamBatchBinding;
 use statevec_frame::stream_batch_protocol::{
     BatchSubmitRefusal, EntryBinding, IngressUnavailableReason, MemberResult, ReplyDisposition, ReplyRequestError,
@@ -20,8 +20,8 @@ enum ClientState {
     Batch {
         context: RequestContext,
         stream: InputRef,
-        // Raft index of the exact result that advanced this stream cursor.
-        // A caller-supplied starting sequence has no such evidence.
+        // The writer's floor: its opened or restored floor, raised to the Raft
+        // index of each consumed applied terminal.
         previous_applied_index: u64,
         endpoints: Vec<(u64, SocketAddr)>,
         maximum_commands: u32,
@@ -69,17 +69,17 @@ impl std::fmt::Debug for ClientState {
 }
 
 /// One stream's memory-only request owner, never cloneable or externally constructible.
-/// Recovery requires caller-retained original intent through `try_import`; there
-/// is no SDK resume file or frontier-based reconstruction.
+/// On restart, the caller restores the saved cursor and gives `try_resume`
+/// the journaled original and any saved commitment. The application owns the file.
 /// ```compile_fail,E0599
-/// fn duplicate(client: statevec_ingress_client::BatchClient) { let _second = client.clone(); }
+/// fn duplicate(client: statevec_ingress_client::manual::BatchClient) { let _second = client.clone(); }
 /// ```
 /// ```compile_fail,E0603
 /// use statevec_ingress_client::client::ClientState;
 /// ```
 /// ```compile_fail,E0599
 /// // A lost process cannot reconstruct custody from a legacy SDK directory.
-/// let _resume = statevec_ingress_client::BatchClient::resume_with_io;
+/// let _resume = statevec_ingress_client::manual::BatchClient::resume_with_io;
 /// ```
 #[derive(Debug)]
 #[must_use = "retain the client and its pending request; dropping an in-memory client loses that request"]
@@ -87,11 +87,12 @@ pub struct BatchClient {
     state: ClientState,
 }
 
-/// Physical observations and driving. Acceptance, import and consumption use
-/// only `try_submit`, `try_import` and `poll_event`.
+/// Physical observations and driving. The application uses `try_submit` for
+/// fresh input, `try_resume` for journal recovery, `try_import` for direct
+/// import and `poll_event` to consume the result.
 /// ```compile_fail,E0599
 /// fn batch_adoption_is_not_a_drive_event(batch: statevec_frame::ClientStreamBatch) {
-///     let _event = statevec_ingress_client::ClientEvent::AdoptBatch { batch };
+///     let _event = statevec_ingress_client::manual::ClientEvent::AdoptBatch { batch };
 /// }
 /// ```
 #[derive(Debug)]
@@ -116,13 +117,13 @@ pub enum ClientEvent {
     /// Framing/short reads remain mechanical; the owner decodes and classifies.
     Read {
         operation_id: u64,
-        result: Result<Vec<u8>, ingress_api::stream_batch::ReadError>,
+        result: Result<Vec<u8>, statevec_ingress_api::stream_batch::ReadError>,
     },
     /// The physical reader checked the full envelope. The owner still decodes
     /// the body, checks its limits and associates the reply with its exchange.
     VerifiedRead {
         operation_id: u64,
-        frame: ingress_api::stream_batch::VerifiedFrame,
+        frame: statevec_ingress_api::stream_batch::VerifiedFrame,
     },
     /// This connection still holds an incomplete reply at a scheduling turn.
     /// A concurrent completed write returns its exact request id on the same turn.
@@ -191,6 +192,18 @@ pub enum ClientError {
     InvalidLimit,
     InvalidEndpoints,
     InvalidStream,
+    /// The stream cursor belongs to another genesis than the session.
+    ForeignCursor,
+    /// The writer journal cannot represent this transition or these durable fields.
+    InvalidWriterJournal,
+    JournalBatch { source: ClientStreamBatchError },
+    JournalFrame { source: statevec_frame::wire::WireError },
+    JournalMarker { source: statevec_frame::command::CommandPayloadError },
+    JournalBinding { source: statevec_frame::applied_binding::AppliedStreamBatchBindingError },
+    /// A live application result without the marker's engine chain requires reconciliation.
+    MarkerBindingRequired,
+    /// A current Reconcile observed another batch or coverage at its requested floor.
+    MarkerDisplaced { proof: crate::MarkerDisplacement },
     InvalidTime {
         source: ClockReadError,
     },
@@ -200,6 +213,8 @@ pub enum ClientError {
     },
     Full,
     NotConnected,
+    /// The local admission deadline elapsed before the writer accepted the original.
+    AdmissionDeadlineExpired,
     Stopped,
     RequestLifetimeExpired,
     TooLarge {
@@ -218,12 +233,12 @@ pub enum ClientError {
     BatchReservationInvariant,
     BatchConnectionInvariant,
     BatchFrame {
-        source: ingress_api::stream_batch::FrameError,
+        source: statevec_ingress_api::stream_batch::FrameError,
     },
     /// A read request outside the frame or read bounds, or a read reply that
     /// does not decode under them.
     ReadFrame {
-        source: ingress_api::stream_batch::FrameError,
+        source: statevec_ingress_api::stream_batch::FrameError,
     },
     /// A read reply for the sent attempt whose context or answer does not
     /// match the request: its identity, record count or minimum.
@@ -234,7 +249,7 @@ pub enum ClientError {
         source: ReplyRequestError,
     },
     BatchRead {
-        source: ingress_api::stream_batch::ReadError,
+        source: statevec_ingress_api::stream_batch::ReadError,
     },
     BatchWrite {
         source: std::io::Error,
@@ -342,7 +357,7 @@ pub trait DrivenClient: driven::Sealed {
 
 pub(crate) fn partial_reply_timeout(operation_id: u64, partial: Option<(u64, IncompleteFrame)>) -> Option<ClientResult> {
     let (_, cursor) = partial.filter(|(id, _)| *id == operation_id)?;
-    let cause = ClientError::BatchRead { source: ingress_api::stream_batch::ReadError::FrameRead {
+    let cause = ClientError::BatchRead { source: statevec_ingress_api::stream_batch::ReadError::FrameRead {
         frame: cursor.into(), source: std::io::ErrorKind::TimedOut.into(),
     } };
     Some(ClientResult::ConnectionFault { operation_id, cause })

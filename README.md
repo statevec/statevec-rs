@@ -7,15 +7,22 @@ commands and checks their execution.
 This repository provides the Rust SDK, guides, examples and an in-memory
 engine for testing business logic. The [user guide](docs/user-guide/README.md)
 lists the supported Linux distributions for ARM64 and x86-64 nodes.
+Use the [matching SDK tag and lockfile](docs/user-guide/README.md#obtain-and-verify-the-sdk)
+with the architecture-specific Node bundle.
 
 ## Development compatibility
 
 Core authors import from `statevec_api::plugin` and use `statevec_api::export_core_plugin!`.
 Projector authors import from `statevec_projector_api::plugin` and use
 `statevec_projector_api::export_projector_plugin!`. Every Projector declares
-its decoder IDL. The documented RC1 imports, types and macros remain supported
-through 1.x on its supported Rust toolchain. Pin all StateVec dependencies to
-the same revision and retain the lockfile for reproducible builds.
+its decoder IDL. Pin all StateVec dependencies to the same release tag and
+retain the lockfile for reproducible builds.
+
+When moving to RC2, rebuild plugins against the matching SDK. Handlers
+should propagate event failures with `tx.emit_typed_event::<E>(payload)?`.
+Custom implementations of `TypedTxContext::emit_typed_event` and
+`TxWriteContext::emit_event_raw` must return `Result<(), Self::Error>`.
+Return the host error on refusal and `Ok(())` only on success.
 
 ## Start here
 
@@ -28,6 +35,12 @@ cargo nextest run -p bank -p flight-booking
 The Bank example covers deposits, withdrawals, transfers, events and refusal.
 The flight-booking example covers inventory and reservations.
 
+Build a Rust Core with `tools/sv-core-check/sv-core-build`. The command checks
+the selected target and its local business libraries before compiling the
+plugin. Build automation can read its relative path from
+`workspace.metadata.statevec.core-build` in this SDK's Cargo.toml.
+Setup and packaging are in `docs/user-guide/core-plugins.md`.
+
 ## Libraries
 
 | Crate | Purpose |
@@ -36,11 +49,10 @@ The flight-booking example covers inventory and reservations.
 | `statevec-model` | Records, commands, events, schemas, keys and schema identity |
 | `statevec-macros` | Schema declarations, accessors, builders and checked payloads; use them through `statevec` |
 | `statevec-api` | Business transaction interfaces and the plugin ABI |
-| `statevec-package` | Canonical Core `.svtar` codec, static ELF checks and the SDK-only `sv-package pack` command |
+| `statevec-frame` | Client inputs, intent identity, result bindings and Core declarations for `sv-package` |
 | `statevec-test` | A small memory engine and helpers for local tests |
 | `statevec-ingress-client` | Bounded cluster client with manual, background and async driving |
-| `ingress-api` | Request/reply codecs and incremental frame readers |
-| `statevec-frame` | Client inputs, intent identity and application-result bindings |
+| `statevec-ingress-api` | Request/reply codecs and incremental frame readers |
 | `statevec-projector-api` | Applied Raft entries, Tx outputs, consistent Snapshots and durable offset reports |
 
 Application crates usually depend on `statevec`, with `statevec-test` as a

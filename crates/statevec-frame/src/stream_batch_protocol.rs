@@ -49,12 +49,25 @@ pub struct RequestContext {
     pub request_id: NonZeroU64,
 }
 
+/// Applied progress the writer requires for Submit and Reconcile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamPosition {
+    /// The highest Raft index the writer has seen applied for its stream. A
+    /// node whose applied index is below it answers retryably.
+    pub floor: u64,
+}
+
+pub const STREAM_POSITION_BYTES: usize = 8;
+/// Submit and Reconcile carry the writer's stream position after the
+/// context, so their canonical intent starts here.
+pub const BATCH_REQUEST_PREFIX_BYTES: usize = REQUEST_PREFIX_BYTES + STREAM_POSITION_BYTES;
+
 /// Both operations retain the complete original intent. Querying history is not
 /// a submission, and decoding either variant reserves no owner/client capacity.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
-    Submit { context: RequestContext, batch: ClientStreamBatch },
-    Reconcile { context: RequestContext, batch: ClientStreamBatch },
+    Submit { context: RequestContext, position: StreamPosition, batch: ClientStreamBatch },
+    Reconcile { context: RequestContext, position: StreamPosition, batch: ClientStreamBatch },
 }
 
 impl Request {
@@ -64,11 +77,48 @@ impl Request {
         }
     }
 
+    pub fn position(&self) -> StreamPosition {
+        match self {
+            Self::Submit { position, .. } | Self::Reconcile { position, .. } => *position,
+        }
+    }
+
     pub fn batch(&self) -> &ClientStreamBatch {
         match self {
             Self::Submit { batch, .. } | Self::Reconcile { batch, .. } => batch,
         }
     }
+}
+
+/// Read the next sequence of `stream_id` at a node that has applied at least
+/// `min_applied`. A node below it answers `Unavailable` with
+/// `BelowStreamFloor` until its applied state reaches the requested index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStatusRequest {
+    pub context: RequestContext,
+    pub stream_id: crate::StreamId,
+    pub min_applied: u64,
+}
+
+/// The node's answer from one applied state, stamped by the reply observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamStatusAnswer {
+    /// The next sequence at the stamped applied index. It is always positive.
+    Status { next_sequence: u64 },
+    /// This node cannot answer now, for the observation's unavailable reason.
+    /// Another node or a later attempt can.
+    Unavailable,
+    /// Refused without an applied answer, such as `Unauthorized` for the operator stream.
+    Refused(BatchSubmitRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStatusReply {
+    pub context: RequestContext,
+    pub stream_id: crate::StreamId,
+    /// Present on every answer except a refusal, which may omit it.
+    pub observation: Option<ReplyObservation>,
+    pub answer: StreamStatusAnswer,
 }
 
 /// A routing hint from the source of a planned leader transfer.
@@ -143,6 +193,9 @@ pub enum IngressUnavailableReason {
     HistoryScanLimited,
     Draining,
     Failed,
+    /// This node has applied less than the request's stream floor; another
+    /// node or a later attempt can answer.
+    BelowStreamFloor,
     /// A reason code this SDK does not recognize. It grants no routing advice.
     Unrecognized { observed: u8 },
 }
@@ -220,6 +273,8 @@ pub enum BatchSubmitRefusal {
     /// Local target acquisition failed before proposal. Keep the exact intent;
     /// this is not a committed lifecycle rejection or automatic retry advice.
     CoreRuntimeFailure,
+    /// A representable ID outside this history’s fixed set.
+    StreamOutOfRange,
     /// A refusal code this SDK does not recognize. It grants no retry advice.
     Unrecognized { observed: u8 },
 }

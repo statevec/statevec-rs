@@ -3,19 +3,40 @@
 ## Dependencies
 
 Application code depends on `statevec`. Local tests add `statevec-test`.
-For a published RC1 tag, pin both dependencies to the same version.
+Pin every StateVec dependency to the GitHub tag that matches the host release.
+For `1.0.0-rc.2`, use these entries in your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-statevec = { git = "https://github.com/jumpex-io/statevec-rs.git", tag = "v1.0.0-rc.1" }
+statevec = { git = "https://github.com/statevec/statevec-rs.git", tag = "v1.0.0-rc.2" }
 
 [dev-dependencies]
-statevec-test = { git = "https://github.com/jumpex-io/statevec-rs.git", tag = "v1.0.0-rc.1" }
+statevec-test = { git = "https://github.com/statevec/statevec-rs.git", tag = "v1.0.0-rc.2" }
 ```
 
-For a staged candidate, use paths into its extracted SDK. Keep all StateVec
-dependencies and this guide at that same revision. Use the matching Node
-distribution for loaded tests and keep the application's `Cargo.lock`.
+For a staged candidate, use paths into its separately exported and
+[verified SDK tree](../../README.md#obtain-and-verify-the-sdk). Set all SDK
+paths to that same tree. Use the matching Node distribution for loaded tests.
+
+An external application's manifest needs its own lockfile. When creating
+one, seed the application's workspace root with the reviewed SDK `Cargo.lock`
+and run Cargo once without `--locked` to resolve the application manifest.
+Use `--offline` if both sets of dependencies are already cached.
+
+```sh
+cp "$SDK/Cargo.lock" "$APP/Cargo.lock"  # for a new workspace with no lockfile
+cargo check --manifest-path "$APP/Cargo.toml" --offline
+# Review the resulting $APP/Cargo.lock before accepting it.
+cargo check --manifest-path "$APP/Cargo.toml" --locked --offline
+```
+
+Review any new packages and version or source changes against the SDK lock.
+The app may need additional dependencies and Git-based StateVec entries.
+Preserve the reviewed versions and sources of shared third-party packages
+or review the resolution changes explicitly. Keep an existing application
+lockfile and review its changes instead of overwriting it. Cache the resulting
+graph with `cargo fetch --locked` before moving the application offline,
+commit its lockfile, then use `--locked` in CI.
 
 ## Local execution
 
@@ -67,6 +88,24 @@ checkout, run:
 ```sh
 cargo nextest run --locked -p bank -p flight-booking -p statevec-test
 ```
+
+### Due callbacks and scheduling
+
+The test host has no scheduler and no `FireDue` entry. Test the callback's
+business logic as ordinary transaction code: keep it in a function generic over
+`TypedTxContext`, as `release_hold` in
+[business-logic.md](business-logic.md#due-callbacks), and call it in
+`TestHost::transaction_at` with the trigger time you want. Delete the row in
+the same transaction first, as the engine does, and assert the records and
+events afterwards. Candidate rules and refusal codes are tested the same way.
+
+Test scheduling itself, the trigger order, pacing and recovery, on a local
+cluster with `sv-local` and the exported Core. The `node` section of the
+profile accepts `scheduler_min_interval_ms` and
+`scheduler_max_backoff_ms`; `sv-admin query-scheduler` reports the head
+and the frontier, and committed history shows each fired row once. The
+loadable example `crates/statevec/examples/core_booking/` declares two
+schedule tables and a callback.
 
 ### Calling transaction helpers
 
@@ -176,13 +215,16 @@ Export from the final `cdylib` with `statevec_api::export_core_plugin!` using
 `panic = "unwind"`. See `crates/statevec/examples/core_bank.rs` and
 `docs/user-guide/core-plugins.md` for the working example and package declaration.
 
-Build for the Node's target and pack with `sv-package pack`. Verify the
-package with the matching server distribution's `sv-package verify`, which
-loads the Core and checks its reported version. Use a fresh local cluster to
+Generate the declaration with `statevec_frame::core_declaration` using the
+configured schema, execution revision and invariants flag. Build the Core for
+the Node's target with `tools/sv-core-check/sv-core-build` from the matching
+SDK. Run `sv-package pack` with the binary in the matching Linux bundle. On
+the target architecture, `sv-package verify` loads the Core and checks its
+configured version. Use a fresh local cluster to
 exercise initialization, schema-invalid input, candidate-rule rollback and
 the client-visible outcome when applicable. The public launcher instructions
-are in `tools/sv-local/README.md`. For RC1 design-partner trials, use
-CrossCheck as described in the Core guide.
+are in the [Linux guide](../../linux-installation.md#run-a-local-trial).
+Use CrossCheck for RC2 design-partner trials as described in the Core guide.
 
 ### Writer and read model
 

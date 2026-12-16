@@ -1,6 +1,6 @@
 // Included in the single client port module. Only partial I/O and readiness
 // live here; all connection/retry/deadline/terminal decisions stay in the owner.
-use ingress_api::stream_batch::{FrameReader, ReadError, ReadProgress};
+use statevec_ingress_api::stream_batch::{FrameReader, ReadError, ReadProgress};
 use std::num::NonZeroU64;
 use std::task::Poll;
 

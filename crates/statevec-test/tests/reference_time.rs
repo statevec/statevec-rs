@@ -57,7 +57,7 @@ impl ClockRuntime {
         // Write before reading time so an unavailable input exercises rollback.
         tx.create_typed::<Row, _>(|row| { row.init_id(command.value()); })?;
         let time = tx.ref_tx_time_ns()?;
-        tx.emit_typed_event::<Stamped>(Stamped::builder().set_time_ns(time).build().unwrap());
+        tx.emit_typed_event::<Stamped>(Stamped::builder().set_time_ns(time).build().unwrap())?;
         Ok(())
     }
 }
@@ -74,8 +74,7 @@ impl RuntimePlugin for ClockRuntime {
     fn run_tx(&self, host: &mut dyn RuntimeHostContext, command: &dyn RuntimeCommandEnvelope) -> Result<(), RuntimePluginError> {
         self.preflight_try_dispatch_clock(command.command_kind(), command.payload())
             .map_err(|error| RuntimePluginError::new(format!("{error:?}")))?;
-        host.debug_log(format!("{}:{}", command.ext_seq(), command.ref_ext_time_us()))
-            .map_err(|error| RuntimePluginError::new(error.to_string()))?;
+        sv_debug!(host, "{}:{}", command.ext_seq(), command.ref_ext_time_us());
         assert!(self.try_dispatch_clock(host, command)
             .map_err(|error| RuntimePluginError::new(format!("{error:?}")))?);
         Ok(())
@@ -187,6 +186,8 @@ fn plugin_run_at_keeps_external_time_and_sequence_separate_and_preflights_payloa
     assert!(host.run::<Stamp>(Stamp::builder().set_value(3).build().unwrap()).is_err(), "untimed run cannot inherit the last time");
     assert_eq!(host.record_count(), 2);
     assert_eq!(host.events().len(), 2);
-    assert_eq!(host.debug_logs().len(), 2, "failed calls roll back diagnostics too");
+    // The refused payload took sequence 22 and never ran; the failed call
+    // rolled back its records and events, not its line.
+    assert_eq!(host.debug_logs(), ["20:123456", "21:123456", "23:123456"]);
     assert_eq!(host.ref_tx_time_ns(), Err(ReferenceTimeUnavailable));
 }

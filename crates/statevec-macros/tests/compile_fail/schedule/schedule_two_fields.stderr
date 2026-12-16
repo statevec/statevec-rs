@@ -1,0 +1,5 @@
+error: schedule index 'due' must have exactly one field; it has 2
+ --> tests/compile_fail/schedule/schedule_two_fields.rs:3:115
+  |
+3 | #[record(kind = 1, record_len = 64, index(id = 0, name = "due", fields = [due_at_ms, order_id]), schedule(index = "due"))]
+  |                                                                                                                   ^^^^^

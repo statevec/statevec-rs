@@ -19,6 +19,7 @@ pub enum CommandPayloadError {
     TrailingBytes,
     SequenceWithoutFlag,
     TimeWithoutFlag,
+    InvalidRecoveryMarker,
 }
 
 impl std::fmt::Display for CommandPayloadError {
@@ -54,6 +55,15 @@ const RUNTIME_BINARY_V0_FLAG_REF_EXT_TIME_US: u16 = 0x0002;
 const RUNTIME_BINARY_V0_KNOWN_FLAGS: u16 = RUNTIME_BINARY_V0_FLAG_EXT_SEQ | RUNTIME_BINARY_V0_FLAG_REF_EXT_TIME_US;
 const RUNTIME_BINARY_V0_HEADER_LEN: usize = 8 + 2 + 2 + 8 + 8 + 4;
 pub const SYSTEM_LEVEL_CHANGE_COMMAND_KIND: u16 = 0xF003;
+/// The engine-owned `FireDue` trigger. It has no parameters, so its payload is
+/// empty; a payload is a deterministic refusal, not a decode fault.
+pub const SYSTEM_SCHEDULE_COMMAND_KIND: u16 = 0xF004;
+
+/// Inspect the reserved header before applying the full envelope checks.
+pub fn has_recovery_marker_kind(bytes: &[u8]) -> bool {
+    bytes.starts_with(RUNTIME_BINARY_V0_MAGIC)
+        && bytes.get(10..12) == Some(crate::recovery_marker::RECOVERY_MARKER_COMMAND_KIND.to_le_bytes().as_slice())
+}
 
 /// Recognize the reserved envelope without admitting it for execution.
 pub fn level_change_target(bytes: &[u8]) -> Option<u16> {
@@ -81,8 +91,29 @@ pub fn encode_runtime_binary_command_payload(
     encode_envelope(command.command_kind(), command.ext_seq(), command.ref_ext_time_us(), command.payload())
 }
 
-// Only the ordinary encoder and the typed lifecycle encoder call this. There
-// is no public arbitrary-system-kind encoding path.
+/// Encodes the parameterless `FireDue` trigger at one stream sequence.
+pub fn encode_fire_due_command(ext_seq: u64) -> EngineCommandPayload {
+    encode_envelope(SYSTEM_SCHEDULE_COMMAND_KIND, ext_seq, 0, &[]).expect("an empty body always fits")
+}
+
+/// Encode the shared wire envelope around a host-supplied lifecycle body.
+#[doc(hidden)]
+pub fn encode_lifecycle_envelope(
+    ext_seq: u64,
+    ref_ext_time_us: u64,
+    body: &[u8],
+) -> Result<EngineCommandPayload, CommandPayloadError> {
+    encode_envelope(statevec_model::SYSTEM_LIFECYCLE_COMMAND_KIND, ext_seq, ref_ext_time_us, body)
+}
+
+/// Check the full envelope length before allocating a nested command body.
+#[doc(hidden)]
+pub fn check_envelope_body_len(length: usize) -> Result<(), CommandPayloadError> {
+    encoded_length(length).map(|_| ())
+}
+
+// The business encoder checks its kind. The lifecycle helper accepts raw body
+// bytes at a fixed lifecycle kind, which the node validates on decode.
 pub(crate) fn encode_envelope(
     kind: u16,
     ext_seq: u64,
@@ -107,15 +138,19 @@ pub(crate) fn encode_envelope(
 
 impl CommandDecoder {
     /// Decode the execution envelope without copying its body. This recognizes
-    /// the lifecycle kind as well as user kinds; ordinary `decode_checked`
-    /// continues to refuse all system kinds. Reserved 0xF000/0xF001 refuse here.
+    /// the lifecycle, recovery-marker and `FireDue` kinds as well as user kinds, so engine
+    /// dispatch, not the decoder, refuses a misplaced one. Ordinary
+    /// `decode_checked` continues to refuse all system kinds. Every other
+    /// system kind, including reserved 0xF000/0xF001 and 0xF003, refuses here.
     pub fn decode_envelope<'a>(
         &self,
         payload: &'a EngineCommandPayload,
     ) -> Result<CommandEnvelope<'a>, CommandPayloadError> {
         self.check_codec(payload)?;
         let envelope = decode_runtime_binary_v0_envelope(&payload.payload_bytes)?;
-        if envelope.command_kind != SYSTEM_LIFECYCLE_COMMAND_KIND {
+        if envelope.command_kind == crate::recovery_marker::RECOVERY_MARKER_COMMAND_KIND {
+            crate::recovery_marker::RecoveryMarker::decode(envelope.payload)?;
+        } else if !matches!(envelope.command_kind, SYSTEM_LIFECYCLE_COMMAND_KIND | SYSTEM_SCHEDULE_COMMAND_KIND) {
             check_command_kind(envelope.command_kind)?;
         }
         Ok(envelope)

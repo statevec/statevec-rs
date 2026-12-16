@@ -11,26 +11,19 @@
 //! [`ConsumeOffset`] supplies a bounded four-field UTF-8 properties codec. On Unix,
 //! [`FileOffsetStore`] persists it explicitly; applications report durability
 //! separately through [`plugin::ProjectorControlPort::report_durable_offset`].
-//! [`native`] contains the host's owned-entry/receiver/control traits; these are
-//! separate from the borrowed plugin API. Raw adapters use [`plugin::ffi`].
+//! Raw adapters use [`plugin::ffi`].
 //!
 //! ```
-//! use statevec_projector_api::native::{AppliedRaftEntry, AppliedTx};
-//! fn event_count<F: AppliedRaftEntry>(entry: &F) -> usize {
-//!     entry.txs().iter().map(|tx| tx.output().events.len()).sum()
-//! }
+//! use statevec_projector_api::plugin::RaftEntryView;
+//! fn transactions(entry: &RaftEntryView<'_>) -> usize { entry.tx_count() }
 //! ```
 //!
-//! A trait implementation is not proof of commitment. The production source's
-//! concrete entry and token types have private constructors; its control endpoint
-//! accepts only that source's concrete report type. Public position and
-//! restore metadata cannot manufacture those tokens. Local substitutes may
-//! implement these traits for application tests without acquiring runtime authority.
+//! A readable source position cannot acknowledge durable work.
 //!
 //! ```compile_fail,E0308
-//! use statevec_projector_api::{SourcePosition, native::ProjectorControl};
-//! fn acknowledge_from_metadata<C: ProjectorControl>(control: &C, position: SourcePosition) {
-//!     control.enqueue_durable_offset(position);
+//! use statevec_projector_api::{SourcePosition, plugin::ProjectorControlPort};
+//! fn acknowledge_from_metadata(control: &ProjectorControlPort<'_>, position: SourcePosition) {
+//!     control.report_durable_offset(&position);
 //! }
 //! ```
 //!
@@ -38,12 +31,25 @@
 //! does not acknowledge durable processing. Save business effects and the
 //! complete offset before declaring its token durable.
 
-pub mod native;
 mod types;
 mod offset;
 #[cfg(unix)]
 mod offset_file;
 pub mod plugin;
+/// Types used by application Projectors to configure, receive and confirm work.
+pub mod prelude {
+    pub use crate::{ConsumeOffset, HistoryMode, SupportedHistoryModes};
+    pub use crate::plugin::{
+        ConfigureError, ConfiguredProjector, ControlDecision, ControlProgress, Delivery, Offer,
+        PendingDurableOffset, PendingSnapshotConfirmation, PreparedProjector, ProjectorConfig,
+        ProjectorError, ProjectorIo, ProjectorModule, ProjectorPrepare, SchemaCompatibility, SourceIdentity,
+        StartRequest,
+    };
+}
+/// The `log` crate a Projector logs with. The SDK installs the plugin's
+/// logger before any author code runs; records reach the node's Projector
+/// log. Do not install another logger: its `set_logger` fails.
+pub use log;
 
 #[cfg(unix)]
 pub use offset_file::{FileOffsetStore, OffsetFileError, OffsetStoreError, OffsetStoreOperation};

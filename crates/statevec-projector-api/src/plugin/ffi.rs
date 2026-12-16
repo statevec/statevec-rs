@@ -4,7 +4,7 @@ use std::ffi::c_void;
 pub use statevec_api::plugin::ffi::{SvBytes, SvDiscovery, SvHeader, SvKey, SvSchemaIdentity};
 pub use super::SvStatus;
 pub use super::wire::{receive_tag, offer_tag, state_tag, reply_tag, status_kind, rejection_reason, recovery_tag, recovery_mode,
-    query_key_tag, query_reply_tag, query_rejection};
+    start_initialization, query_key_tag, query_reply_tag, query_rejection};
 
 pub const PROJECTOR_ABI_MAJOR: u32 = 1;
 pub const PROJECTOR_KIND: u32 = 2;
@@ -30,8 +30,38 @@ pub const PROJECTOR_CAPABILITIES: u64 =
 /// Optional host-table capability: the table is `SvProjectorHostQuery`.
 /// A host provides it only with that exact table size; it is never required.
 pub const ENGINE_QUERY_CAPABILITY: u64 = 0x80;
-pub const PROJECTOR_HOST_CAPABILITIES: u64 =
-    PROJECTOR_BASE_CAPABILITIES | PROJECTOR_MODE_CAPABILITIES | ENGINE_QUERY_CAPABILITY;
+/// Optional host capability: a continuous start from the engine state at the
+/// durable offset (`StartRequest::ContinuousWithState`, start initialization
+/// `CONTINUOUS_STATE`). A host offers it in `provided_caps` only; its
+/// `required_caps` and every module that does not opt in are unchanged. A
+/// module requires it in its own table only when it declares
+/// `ProjectorModule::USES_CONTINUOUS_STATE`, and a host without it refuses
+/// that module at load.
+pub const CONTINUOUS_STATE_CAPABILITY: u64 = 0x200;
+/// Plugin-provided declaration: the table carries `SvProjectorDescribed`,
+/// the base table followed by the package's name and revision. A host
+/// checks and copies both labels at load, and refuses a short table or a
+/// malformed label before `configure`. It is never a host interface, so it
+/// is never in `required_caps`. Since `PROJECTOR_LOG_CAPABILITY`, which
+/// implies it, every package provides it; empty labels declare nothing. The
+/// labels identify nothing: the artifact digest identifies the package.
+pub const PROJECTOR_METADATA_CAPABILITY: u64 = 0x400;
+/// The table is `SvProjectorLogged`: the described table followed by
+/// `install_log`. A package sets it in both `provided_caps` and
+/// `required_caps`, so a host that does not know it refuses the package
+/// before reading past the base table; a host that knows it refuses a
+/// package without it. It implies `PROJECTOR_METADATA_CAPABILITY`.
+pub const PROJECTOR_LOG_CAPABILITY: u64 = 0x800;
+/// `SvProjectorLogHost::max_level` and a record's level: 0 off, 1 error,
+/// 2 warn, 3 info, 4 debug, 5 trace, the order of `log::LevelFilter`.
+pub const PROJECTOR_LOG_LEVEL_TRACE: u32 = 5;
+/// The Core's limits, so one validator serves both: UTF-8 without NUL.
+pub const MAX_PROJECTOR_NAME_BYTES: u64 = 128;
+pub const MAX_PROJECTOR_REVISION_BYTES: u64 = 4096;
+pub const PROJECTOR_HOST_CAPABILITIES: u64 = PROJECTOR_BASE_CAPABILITIES
+    | PROJECTOR_MODE_CAPABILITIES
+    | ENGINE_QUERY_CAPABILITY
+    | CONTINUOUS_STATE_CAPABILITY;
 pub const MAX_ENGINE_QUERY_KEYS: u64 = 4096;
 pub const MAX_ENGINE_QUERY_KEY_BYTES: u64 = 1024;
 /// Record bytes in one answer; a larger answer is `REPLY_TOO_LARGE`.
@@ -205,6 +235,34 @@ pub struct SvProjector {
     /// Immutable plugin-owned IDL, borrowed until library retirement. Required
     /// for Exact as well as Additive; it describes the plugin's decoder.
     pub decoder_idl: Option<unsafe extern "C" fn(*mut SvBytes) -> SvStatus>,
+}
+/// The table of a package that provides `PROJECTOR_METADATA_CAPABILITY`.
+/// Both labels name static bytes, readable while the library stays loaded;
+/// a label may be empty.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SvProjectorDescribed { pub base: SvProjector, pub name: SvBytes, pub revision: SvBytes }
+/// The host's log sink, lent to `install_log`. `record` and `context` stay
+/// valid for the process lifetime and may be called from any thread, also
+/// after the worker ended; a call then is counted and discarded. `record`
+/// takes the level (1 error to 5 trace), the target and the message, both
+/// UTF-8, and a nonzero `truncated` when the plugin cut the message.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SvProjectorLogHost {
+    pub context: *mut c_void,
+    pub record: Option<unsafe extern "C" fn(*mut c_void, u32, SvBytes, SvBytes, u32)>,
+    pub max_level: u32,
+    pub reserved: u32,
+}
+/// The table of a package that provides `PROJECTOR_LOG_CAPABILITY`. The
+/// host calls `install_log` once, before `decoder_idl`; records below
+/// `max_level` are never formatted.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SvProjectorLogged {
+    pub described: SvProjectorDescribed,
+    pub install_log: Option<unsafe extern "C" fn(*const SvProjectorLogHost) -> SvStatus>,
 }
 
 /// One lookup. `UNIQUE_KEY` uses kind, uk_id and the encoded key bytes;

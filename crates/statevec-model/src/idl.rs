@@ -148,7 +148,9 @@ fn field_type_json(
         FieldType::VarBytes => w.write_str("varBytes"),
         FieldType::EnumU8 => {
             if let Some(name) = enum_type_name {
-                w.buf.push_str(&format!("{{\"defined\": \"{}\"}}", name));
+                w.buf.push_str("{\"defined\": ");
+                w.write_str(name);
+                w.buf.push('}');
             } else {
                 w.write_str("enumU8");
             }
@@ -205,6 +207,8 @@ pub enum SchemaIdlError {
     UniqueKeyFieldNotActive { kind: u16, key_id: u8, field: String },
     /// A unique key has no native encoder and cannot be encoded from its metadata.
     UniqueKeyEncodingUnsupported { kind: u16, key_id: u8 },
+    /// A record's schedule binding is invalid.
+    ScheduleBinding { kind: u16, reason: crate::ScheduleBindingError },
     /// Declared fingerprints do not match the decoded schema definitions.
     FingerprintMismatch { declared: SchemaIdentity, computed: SchemaIdentity },
 }
@@ -224,6 +228,9 @@ impl fmt::Display for SchemaIdlError {
             }
             Self::UniqueKeyEncodingUnsupported { kind, key_id } => {
                 write!(f, "record {kind} unique key {key_id} has unsupported generic encoding metadata")
+            }
+            Self::ScheduleBinding { kind, reason } => {
+                write!(f, "record {kind} has an invalid schedule binding: {reason:?}")
             }
             Self::FingerprintMismatch { declared, computed } => {
                 write!(f, "schema IDL fingerprint mismatch: declared {declared:?}, computed {computed:?}")
@@ -292,6 +299,14 @@ struct IdlRecordDefinition {
     fields: Vec<IdlRecordFieldDefinition>,
     #[serde(default)]
     reserved_fields: Vec<IdlRecordFieldDefinition>,
+    #[serde(default)]
+    schedule: Option<IdlScheduleDefinition>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdlScheduleDefinition {
+    index: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -520,6 +535,19 @@ impl SchemaRegistry {
                         }
                     })
                     .collect::<Vec<_>>();
+                let schedule = def
+                    .schedule
+                    .map(|schedule| {
+                        canonical_indexes
+                            .iter()
+                            .find(|index| index.name == schedule.index)
+                            .map(|index| crate::ScheduleDefinition { index_id: index.id })
+                            .ok_or(SchemaIdlError::ScheduleBinding {
+                                kind: def.kind,
+                                reason: crate::ScheduleBindingError::UnknownIndex,
+                            })
+                    })
+                    .transpose()?;
                 let fields = idl_record_fields(def.fields)?;
                 let reserved_fields = idl_record_fields(def.reserved_fields)?;
 
@@ -532,6 +560,7 @@ impl SchemaRegistry {
                     canonical_indexes: leak_slice(canonical_indexes),
                     fields: leak_slice(fields),
                     reserved_fields: leak_slice(reserved_fields),
+                    schedule,
                 })
             })
             .collect::<Result<_, _>>()?;
@@ -996,6 +1025,20 @@ impl SchemaRegistry {
                 w.end_object();
             }
             w.end_array();
+
+            // Absent without a binding, so such a schema keeps its IDL bytes.
+            if let Some(schedule) = def.schedule {
+                let index = def
+                    .canonical_indexes
+                    .iter()
+                    .find(|index| index.id == schedule.index_id)
+                    .expect("registry validated the schedule index");
+                w.key("schedule", false);
+                w.begin_object();
+                w.key("index", true);
+                w.write_str(index.name);
+                w.end_object();
+            }
             w.end_object();
         }
         w.end_array();

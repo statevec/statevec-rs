@@ -247,9 +247,8 @@ pub(crate) fn attr_has_version_arg(attr: &Attribute) -> syn::Result<bool> {
     Ok(false)
 }
 
-#[cfg(test)]
-#[path = "schema_module/ut_schema_module.rs"]
-mod ut_schema_module;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/macros/schema_module_tests.rs"));
 
 pub(crate) fn inject_schema_module_version(attrs: &mut [Attribute], attr_name: &str, version: u16) -> syn::Result<()> {
     for attr in attrs.iter_mut() {

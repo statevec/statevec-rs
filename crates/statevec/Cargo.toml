@@ -18,14 +18,10 @@ statevec_model.workspace = true
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
-statevec_package = { package = "statevec-package", path = "../statevec-package", version = "1.0.0-rc.1" }
+statevec_frame.workspace = true
 
 [[example]]
 name = "core_bank"
-crate-type = ["cdylib"]
-
-[[example]]
-name = "core_gaps"
 crate-type = ["cdylib"]
 
 [[example]]
@@ -37,18 +33,13 @@ name = "core_bank_additive"
 crate-type = ["cdylib"]
 
 [[example]]
-name = "core_bank_revert"
-path = "tests/fixtures/core_bank_revert.rs"
-crate-type = ["cdylib"]
-
-[[example]]
-name = "core_faults"
-crate-type = ["cdylib"]
-
-[[example]]
 name = "core_exchange"
 crate-type = ["cdylib"]
 
 [[example]]
 name = "core_exchange_no_rules"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "core_booking"
 crate-type = ["cdylib"]

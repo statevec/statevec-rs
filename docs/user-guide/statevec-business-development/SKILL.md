@@ -12,10 +12,10 @@ supplies the transaction context.
 
 ## References
 
-- For records, commands, events, enums, keys and indexes, read
-  [schema.md](references/schema.md).
-- For dispatch, rejection codes, determinism and candidate rules, read
-  [business-logic.md](references/business-logic.md).
+- For records, commands, events, enums, keys, indexes and schedule tables,
+  read [schema.md](references/schema.md).
+- For dispatch, rejection codes, determinism, candidate rules and due
+  callbacks, read [business-logic.md](references/business-logic.md).
 - For local tests, Core exports, version changes and cluster integration, read
   [integration-and-testing.md](references/integration-and-testing.md).
 

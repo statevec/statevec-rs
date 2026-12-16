@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Check the selected Rust Core and build its cdylib with the project's Cargo."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tomllib
+
+
+TOOL = Path(__file__).resolve().parent
+
+
+def metadata(project, manifest, *options):
+    return json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--format-version", "1", "--manifest-path", manifest, *options], cwd=project
+    ))
+
+
+def core_target(args, workspace):
+    if args.package:
+        packages = [p for p in workspace["packages"] if p["name"] == args.package]
+    else:
+        packages = [p for p in workspace["packages"] if Path(p["manifest_path"]) == args.manifest_path]
+        if not packages:
+            packages = [p for p in workspace["packages"] if p["id"] in workspace["workspace_default_members"]]
+    if len(packages) != 1:
+        raise ValueError("select one Core package with -p NAME")
+    package = packages[0]
+    for target in package["targets"]:
+        if "cdylib" not in target["crate_types"]:
+            continue
+        if args.example and "example" in target["kind"] and target["name"] == args.example:
+            return package, target
+        if not args.example and "example" not in target["kind"]:
+            return package, target
+    raise ValueError(f"{package['name']} requires a cdylib library or a named cdylib --example")
+
+
+def runtime_sources(graph, package, target):
+    """Select local library sources reachable by the target's Cargo dependencies."""
+    packages = {p["id"]: p for p in graph["packages"]}
+    nodes = {n["id"]: n for n in graph["resolve"]["nodes"]}
+    sources = {target["src_path"]}
+    pending = [package["id"]]
+    visited = set()
+    sdk_crates = TOOL.parents[1] / "crates"
+    while pending:
+        key = pending.pop()
+        if key in visited:
+            continue
+        visited.add(key)
+        dep = packages[key]
+        if dep["source"] is None and (key == package["id"] or Path(dep["manifest_path"]).parent.parent != sdk_crates):
+            for item in dep["targets"]:
+                if set(item["kind"]) & {"lib", "rlib", "cdylib", "dylib", "staticlib"}:
+                    sources.add(item["src_path"])
+        kinds = {None, "dev"} if key == package["id"] and "example" in target["kind"] else {None}
+        for edge in nodes[key]["deps"]:
+            if any(kind["kind"] in kinds for kind in edge["dep_kinds"]):
+                pending.append(edge["pkg"])
+    external = sorted(f"{p['name']}@{p['version']}" for key in visited if (p := packages[key])["source"] is not None)
+    return sorted(str(Path(src).resolve()) for src in sources), external
+
+
+def deployment_target(project, nightly, explicit):
+    if explicit:
+        return explicit
+    # Ask Cargo to merge project and user configuration before choosing the one deployment target.
+    config = json.loads(subprocess.check_output(
+        ["cargo", "+" + nightly, "-Zunstable-options", "config", "get", "--format=json"], cwd=project))
+    target = os.environ.get("CARGO_BUILD_TARGET") or config.get("build", {}).get("target")
+    if isinstance(target, list):
+        if len(target) != 1:
+            raise ValueError("select one configured deployment target with --target")
+        target = target[0]
+    if target and target != "host-tuple":
+        return target
+    return subprocess.check_output(["rustc", "--print", "host-tuple"], text=True, cwd=project).strip()
+
+
+def build_rules(cache, nightly, offline):
+    """Build the release's locked rules once for the host, including when cross-compiling a Core."""
+    host = subprocess.check_output(["rustc", "+" + nightly, "--print", "host-tuple"], text=True).strip()
+    directory = cache / nightly
+    # Application compiler/linker settings apply to the Core. The lint library needs dylint-link.
+    env = os.environ.copy()
+    for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        env.pop(key, None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "-Clinker=dylint-link"
+    env["DYLINT_LINK_ENABLE_COPY_LIBRARY"] = "1"
+    subprocess.run(["cargo", "+" + nightly, "build", "--release", "--locked", "--target", host,
+                    "--target-dir", directory, *(["--offline"] if offline else [])], cwd=TOOL, env=env, check=True)
+    return directory / host / "release"
+
+
+def build(args):
+    if args.manifest_path is None:
+        args.manifest_path = Path(subprocess.check_output(["cargo", "locate-project", "--message-format", "plain"],
+                                                         text=True).strip())
+    args.manifest_path = args.manifest_path.resolve()
+    project = args.manifest_path.parent
+    with (TOOL / "rust-toolchain").open("rb") as config:
+        nightly = tomllib.load(config)["toolchain"]["channel"]
+    mode = [flag for enabled, flag in ((args.locked, "--locked"), (args.offline, "--offline")) if enabled]
+    workspace = metadata(project, args.manifest_path, "--no-deps", *mode)
+    package, target = core_target(args, workspace)
+    manifest = package["manifest_path"]
+    triple = deployment_target(project, nightly, args.target)
+    features = []
+    for feature in args.features:
+        features.extend(["--features", feature])
+    if args.no_default_features:
+        features.append("--no-default-features")
+    if args.all_features:
+        features.append("--all-features")
+    graph = metadata(project, manifest, "--filter-platform", triple, *features, *mode)
+    sources, external = runtime_sources(graph, package, target)
+    target_dir = (args.target_dir or Path(graph["target_directory"])).resolve()
+    cache = target_dir / "sv-core-check"
+    rules = build_rules(cache / "rules", nightly, args.offline)
+    lint_env = dict(os.environ, DYLINT_LIBRARY_PATH=str(rules))
+    if args.offline:
+        lint_env["CARGO_NET_OFFLINE"] = "true"
+    library = ["--fail-on-no-libraries", "--no-metadata", "--lib", "sv_core_check", "--manifest-path", manifest]
+    if args.prepare_offline:
+        # A normal cargo fetch does not build Dylint's toolchain-specific driver.
+        subprocess.run(["cargo", "fetch", "--manifest-path", manifest, "--locked", "--target", triple],
+                       cwd=project, env=lint_env, check=True)
+        subprocess.run(["cargo", "dylint", "list", *library], cwd=project, env=lint_env, check=True)
+        return
+    selection = ["--example", args.example] if args.example else ["--lib"]
+    # Metadata above has resolved the application lock. Both compilers must use that resolution.
+    flags = [*selection, "--target", triple, *features, "--locked"]
+    if args.offline:
+        flags.append("--offline")
+    if args.release:
+        flags.append("--release")
+    elif args.profile:
+        flags.extend(["--profile", args.profile])
+
+    # A previously uninspected crate's Cargo fingerprint must never satisfy a checked build.
+    wrapper = TOOL / "rustc-wrapper"
+    scope = json.dumps(sources)
+    fingerprint = hashlib.sha256(wrapper.read_bytes() + scope.encode()).hexdigest()[:20]
+    lint_env.update(SV_CORE_SOURCES=scope, RUSTC_WRAPPER=str(wrapper), CARGO_TARGET_DIR=str(cache / fingerprint),
+                    DYLINT_RUSTFLAGS="-F sv_core_host_input -F sv_core_debug_mutation")
+    print("Core source check includes these local targets when compiled:", *sources, sep="\n  ", file=sys.stderr, flush=True)
+    if external:
+        print("Registry/git dependency bodies outside this check:", ", ".join(external), file=sys.stderr, flush=True)
+    subprocess.run(["cargo", "dylint", *library, "-p", package["name"], "--", *flags], cwd=project, env=lint_env, check=True)
+    subprocess.run(["cargo", "build", "--manifest-path", manifest, "-p", package["name"],
+                    "--target-dir", target_dir, *flags], cwd=project, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest-path", type=Path)
+    parser.add_argument("-p", "--package")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--lib", action="store_true", help="build the package's cdylib library (default)")
+    selection.add_argument("--example", help="build this cdylib example")
+    parser.add_argument("--target", help="deployment target triple (defaults to Cargo's target or the host)")
+    parser.add_argument("--target-dir", type=Path)
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--release", action="store_true")
+    profile.add_argument("--profile")
+    parser.add_argument("--features", "-F", action="append", default=[])
+    parser.add_argument("--no-default-features", action="store_true")
+    parser.add_argument("--all-features", action="store_true")
+    parser.add_argument("--locked", action="store_true")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--prepare-offline", action="store_true",
+                        help="fetch locked dependencies and prepare the lint library and driver for an offline build")
+    args = parser.parse_args()
+    try:
+        build(args)
+    except ValueError as error:
+        parser.error(str(error))
+    except OSError as error:
+        parser.exit(1, f"sv-core-build: {error}\n")
+    except subprocess.CalledProcessError as error:
+        parser.exit(error.returncode if error.returncode > 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

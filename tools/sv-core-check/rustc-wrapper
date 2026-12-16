@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Apply Cargo Dylint's driver to deployment code, including external path crates."""
+
+import json
+import os
+from pathlib import Path
+import sys
+
+
+command = sys.argv[1:]
+driver = os.environ.get("RUSTC_WORKSPACE_WRAPPER")
+if driver and os.environ.get("DYLINT_LIBS"):
+    # Cargo inserts the workspace wrapper for members only. Use the same driver
+    # for selected external path libraries, and plain rustc for host/build tools.
+    if command[0] == driver:
+        command = command[1:]
+    if "--target" in command and "--crate-name" in command:
+        sources = set(json.loads(os.environ["SV_CORE_SOURCES"]))
+        if any(arg.endswith(".rs") and str(Path(arg).resolve()) in sources for arg in command):
+            # rustc uses the first cap. Cargo or a project can cap dependency lints at allow.
+            command = [driver, command[0], "--cap-lints=forbid", *command[1:]]
+os.execvp(command[0], command)

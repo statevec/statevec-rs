@@ -1,3 +1,4 @@
+/// Discovery visits per pending batch, across all of its silent exchanges.
 const ROUTE_PROBE_LIMIT: u8 = 4;
 // Each probe has its own socket and carries exactly one request. Keeping probe
 // IDs off the batch counter preserves the primary's contiguous Submit range.
@@ -5,6 +6,8 @@ const ROUTE_REQUEST_ID: NonZeroU64 = NonZeroU64::MIN;
 
 /// One optional read-only socket alongside the ordinary connection. Its
 /// scheduling and resource returns are independent of the batch exchange.
+/// Any state but `Idle` is the batch's discovery episode in progress; the
+/// slot's `probe_budget` counts only the visits left.
 #[derive(Debug)]
 enum RouteProbe {
     Idle,
@@ -123,11 +126,13 @@ impl RouteProbe {
                             if peer == *target
                     )
                     && matches!(slot, Some(BatchSlot::Pending {
-                        probe_budget: 0, compatibility_exchange: BatchNextExchange::Reconcile, ..
-                    }));
+                        probe_budget, compatibility_exchange: BatchNextExchange::Reconcile, ..
+                    }) if *probe_budget < ROUTE_PROBE_LIMIT);
             }
             _ => None,
         };
+        // Only a dial spends a visit: a later visit needs one left, and every
+        // probe past scheduling, including a successor, has spent one.
         target.is_none_or(|target| {
             peer.is_some_and(|origin| origin != target)
                 && target < endpoints
@@ -148,12 +153,14 @@ fn batch_can_probe(slot: &Option<BatchSlot>) -> bool {
 }
 
 impl BatchClient {
+    /// Every fully written exchange of a batch with visits left gets its own
+    /// silence interval, including one after reply progress paused discovery.
     fn arm_silence_probe(&mut self, socket: u64, request: NonZeroU64, now: MonotonicMillis) {
         let ClientState::Batch { endpoints, routing_poll_millis, slot, .. } = &mut self.state;
         if endpoints.len() < 2 || !batch_can_probe(slot) {
             return;
         }
-        if let Some(BatchSlot::Pending { attempt, probe_budget: ROUTE_PROBE_LIMIT, .. }) = slot
+        if let Some(BatchSlot::Pending { attempt, probe_budget: 1.., .. }) = slot
             && let BatchAttempt::Awaiting { operation_id, request_id, deadline, probe_after, .. }
                 | BatchAttempt::Querying { operation_id, request_id, deadline, probe_after, .. } = attempt
             && *operation_id == socket
@@ -180,9 +187,11 @@ impl BatchClient {
             self.cancel_route_probe();
             return;
         }
+        // A new episode starts only with no probe socket left over from the
+        // previous one, and resumes with the batch's remaining visits.
         if eligible
             && matches!(route_probe, RouteProbe::Idle)
-            && let Some(BatchSlot::Pending { attempt, probe_budget: ROUTE_PROBE_LIMIT, .. }) = slot
+            && let Some(BatchSlot::Pending { attempt, probe_budget: 1.., .. }) = slot
             && let BatchAttempt::Awaiting { probe_after, .. } | BatchAttempt::Querying { probe_after, .. } = attempt
             && probe_after.is_some_and(|deadline| now >= deadline)
         {
@@ -230,7 +239,7 @@ impl BatchClient {
             }
             RouteProbe::Ready { operation_id, peer, deadline } => {
                 let context = RequestContext { request_id: ROUTE_REQUEST_ID, ..*context };
-                let bytes = match ingress_api::stream_batch::encode_route_request(&context, *maximum_frame_bytes as usize) {
+                let bytes = match statevec_ingress_api::stream_batch::encode_route_request(&context, *maximum_frame_bytes as usize) {
                     Ok(bytes) => bytes,
                     Err(source) => {
                         self.cancel_route_probe();
@@ -305,7 +314,7 @@ impl BatchClient {
                 return self.consume_route_reply(now, frame.decode_route_reply(maximum));
             }
             ClientEvent::Read { result: Ok(bytes), .. } if matches!(route_probe, RouteProbe::Awaiting { .. }) => {
-                return self.consume_route_reply(now, ingress_api::stream_batch::decode_route_reply(&bytes, maximum));
+                return self.consume_route_reply(now, statevec_ingress_api::stream_batch::decode_route_reply(&bytes, maximum));
             }
             ClientEvent::Read { operation_id, result: Err(source) } => {
                 return self.fail_route_probe(operation_id, now, ClientError::BatchRead { source });
@@ -322,7 +331,7 @@ impl BatchClient {
     fn consume_route_reply(
         &mut self,
         now: MonotonicMillis,
-        decoded: Result<(RequestContext, crate::RouteObservation), ingress_api::stream_batch::FrameError>,
+        decoded: Result<(RequestContext, crate::RouteObservation), statevec_ingress_api::stream_batch::FrameError>,
     ) -> ClientResult {
         let ClientState::Batch {
             route_probe: RouteProbe::Awaiting { operation_id, peer, deadline },
@@ -418,13 +427,10 @@ impl BatchClient {
         ClientResult::ConnectionFault { operation_id, cause }
     }
 
+    /// Ends the current episode and retires its socket. The batch keeps its
+    /// unspent visits: a dial is the only thing that spends one.
     fn cancel_route_probe(&mut self) {
-        let ClientState::Batch { route_probe, slot, .. } = &mut self.state;
-        if route_probe.has_pending_discovery()
-            && let Some(BatchSlot::Pending { probe_budget, .. }) = slot
-        {
-            *probe_budget = 0;
-        }
+        let ClientState::Batch { route_probe, .. } = &mut self.state;
         *route_probe = match *route_probe {
             RouteProbe::Closing { operation_id, .. } => RouteProbe::Closing { operation_id, next: None },
             _ => route_probe.operation_id().map_or(RouteProbe::Idle, |operation_id| {

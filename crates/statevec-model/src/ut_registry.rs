@@ -1,7 +1,7 @@
 // Copyright 2026 Jumpex Technology.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::registry::{SchemaRegistry, field_type_tag};
+use crate::registry::{SchemaRegistry, VALUE_VALIDATION_FALLBACKS, field_type_tag};
 use crate::{
     CanonicalIndexDefinition, CommandDefinition, EnumDefinition, EnumVariantDefinition, EventDefinition,
     FieldDefinition, FieldType, KeyBytes, MAX_CANONICAL_INDEX_KEY_BYTES, PayloadFieldDefinition, RecordDefinition,
@@ -12,6 +12,24 @@ fn encode_unique_key(data: &[u8]) -> KeyBytes {
     let mut uk = KeyBytes::new();
     uk.extend_from_slice(&data[..8]);
     uk
+}
+
+#[test]
+fn value_plan_does_not_override_a_callers_definition_of_the_same_kind() {
+    let registry = SchemaRegistry::with_records(Version::new(1, 0), &[RECORD_A]);
+    let fields = Box::leak(Box::new([FieldDefinition {
+        ty: FieldType::FixedBytes, offset: 0, len: 3, ..RECORD_FIELDS_A[0]
+    }]));
+    let foreign = RecordDefinition { fields, ..RECORD_A };
+    let mut payload = vec![0; foreign.data_size as usize];
+    payload[0] = 2;
+    let before = VALUE_VALIDATION_FALLBACKS.get();
+    assert_eq!(registry.validate_record_values(&RECORD_A, &payload), Ok(()));
+    assert_eq!(VALUE_VALIDATION_FALLBACKS.get(), before, "registered layout uses its plan");
+    assert_eq!(registry.validate_record_values(&foreign, &payload), Err(crate::RecordValueError::FixedBytesLength {
+        kind: foreign.kind, field_index: fields[0].field_index, len: 2, capacity: 1,
+    }));
+    assert_eq!(VALUE_VALIDATION_FALLBACKS.get() - before, 1, "foreign layout uses its own fields");
 }
 
 #[test_case::test_case(false, false; "retired generic field")]
@@ -47,6 +65,33 @@ fn native_unique_key_encoder_without_named_fields_still_encodes() {
     let registry = SchemaRegistry::with_records(Version::new(1, 0), &[record]);
     assert!(registry.supports_unique_key_encoding(record.kind));
     assert_eq!(registry.encode_unique_key(record.kind, &7u64.to_le_bytes()).unwrap().as_slice(), &7u64.to_le_bytes());
+}
+
+#[test_case::test_case(1; "dense kind")]
+#[test_case::test_case(crate::USER_KIND_MAX; "sparse kind")]
+fn compiled_keys_keep_declared_order_and_dispatch_by_id(kind: u16) {
+    let record = RecordDefinition {
+        kind,
+        unique_keys: &[
+            UniqueKeyDefinition { id: 1, name: "native", fields: &[], encode: Some(encode_unique_key) },
+            UniqueKeyDefinition { id: 0, name: "generic", fields: &["id"], encode: None },
+        ],
+        canonical_indexes: &[
+            CanonicalIndexDefinition { id: 1, name: "native", fields: &["id"], encode: Some(encode_unique_key) },
+            CanonicalIndexDefinition { id: 0, name: "generic", fields: &["id"], encode: None },
+        ],
+        ..RECORD_A
+    };
+    let registry = SchemaRegistry::with_records(Version::new(1, 0), &[record]);
+    let little = 42u64.to_le_bytes();
+    let big = 42u64.to_be_bytes();
+    let keys = registry.encode_unique_keys(kind, &little).unwrap();
+    assert_eq!((keys[0].unique_key_id, keys[0].bytes.as_slice()), (1, little.as_slice()));
+    assert_eq!((keys[1].unique_key_id, keys[1].bytes.as_slice()), (0, big.as_slice()));
+    assert_eq!(registry.encode_canonical_index(kind, 1, &little).unwrap().as_slice(), little);
+    assert_eq!(registry.encode_canonical_index(kind, 0, &little).unwrap().as_slice(), big);
+    assert_eq!(registry.encode_unique_key(kind, &little[..7]), None);
+    assert_eq!(registry.encode_canonical_index(kind, 2, &little), None);
 }
 
 #[test_case::test_case(FieldType::U128, 16, &["id"]; "unsupported u128")]
@@ -135,6 +180,7 @@ fn record_enum_validation_checks_declared_discriminants(value: u8, valid: bool) 
         canonical_indexes: &[],
         fields: FIELDS,
         reserved_fields: &[],
+        schedule: None,
     };
     let enums = [EnumDefinition {
         name: "Status",
@@ -156,6 +202,64 @@ fn record_enum_validation_checks_declared_discriminants(value: u8, valid: bool) 
         missing.validate_record_values(&definition, &[value]),
         Err(crate::RecordValueError::MissingDefinition { kind: 1, field_index: 1 }),
     );
+}
+
+#[test_case::test_case(1; "dense record kind")]
+#[test_case::test_case(4096; "sparse record kind")]
+fn enum_and_fixed_bytes_report_the_first_invalid_field(kind: u16) {
+    use crate::RecordValueError::{FixedBytesLength, InvalidValue, PayloadTooShort};
+    static FIELDS: &[FieldDefinition] = &[
+        FieldDefinition {
+            name: "status",
+            ty: FieldType::EnumU8,
+            len: 1,
+            enum_type_name: Some("Status"),
+            ..RECORD_FIELDS_A[0]
+        },
+        FieldDefinition {
+            name: "body",
+            ty: FieldType::FixedBytes,
+            field_index: 2,
+            offset: 1,
+            len: 3,
+            ..RECORD_FIELDS_A[0]
+        },
+    ];
+    let def = RecordDefinition { kind, data_size: 4, fields: FIELDS, unique_keys: &[], ..RECORD_A };
+    let variants = EnumDefinition {
+        name: "Status",
+        variants: &[
+            EnumVariantDefinition { name: "Zero", discriminant: 0 },
+            EnumVariantDefinition { name: "NextWord", discriminant: 64 },
+            EnumVariantDefinition { name: "EndWord", discriminant: 127 },
+            EnumVariantDefinition { name: "ThirdWord", discriminant: 128 },
+            EnumVariantDefinition { name: "FourthWord", discriminant: 192 },
+            EnumVariantDefinition { name: "Last", discriminant: 255 },
+        ],
+    };
+    let registry = SchemaRegistry::new(Version::new(1, 0), &[def], &[], &[], &[variants]);
+    let before = VALUE_VALIDATION_FALLBACKS.get();
+    assert_eq!(
+        registry.validate_record_values(&def, &[1, 2, 0]),
+        Err(PayloadTooShort { kind, required: 4, actual: 3 })
+    );
+    for value in u8::MIN..=u8::MAX {
+        let valid = matches!(value, 0 | 64 | 127 | 128 | 192 | 255);
+        let invalid_status = InvalidValue { kind, field_index: 1, value };
+        let body_at_capacity = [value, 1, 0, 0xAC];
+        let body_too_long = [value, 2, 0, 0xAC];
+        assert_eq!(
+            registry.validate_record_values(&def, &body_at_capacity),
+            if valid { Ok(()) } else { Err(invalid_status.clone()) },
+            "status {value}"
+        );
+        assert_eq!(
+            registry.validate_record_values(&def, &body_too_long),
+            Err(if valid { FixedBytesLength { kind, field_index: 2, len: 2, capacity: 1 } } else { invalid_status }),
+            "status {value} with an invalid body length"
+        );
+    }
+    assert_eq!(VALUE_VALIDATION_FALLBACKS.get(), before, "registered enum and byte fields use their plan");
 }
 
 // A FixedBytes<4> field encodes a u16 length prefix plus four capacity bytes.
@@ -180,6 +284,7 @@ fn record_value_validation_checks_fixed_bytes_length(len: u16, expected: Option<
         canonical_indexes: &[],
         fields: FIELDS,
         reserved_fields: &[],
+        schedule: None,
     };
     let registry = SchemaRegistry::with_records(Version::new(1, 0), &[definition]);
     let mut data = [0; 6];
@@ -208,6 +313,7 @@ fn record_value_validation_refuses_fixed_bytes_layout_outside_record(len: u32, o
         canonical_indexes: &[],
         fields,
         reserved_fields: &[],
+        schedule: None,
     };
     let registry = SchemaRegistry::try_new(Version::new(1, 0), &[definition], &[], &[], &[]);
     if offset.checked_add(len).is_none_or(|end| end > data_size) {
@@ -391,6 +497,7 @@ static RECORD_A: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: RECORD_FIELDS_A,
     reserved_fields: &[],
+    schedule: None,
 };
 static RECORD_B: RecordDefinition = RecordDefinition {
     kind: 2,
@@ -401,6 +508,7 @@ static RECORD_B: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: RECORD_FIELDS_B,
     reserved_fields: &[],
+    schedule: None,
 };
 static RECORD_A_WITH_RESERVED: RecordDefinition = RecordDefinition {
     kind: 1,
@@ -411,6 +519,7 @@ static RECORD_A_WITH_RESERVED: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: RECORD_FIELDS_A,
     reserved_fields: RESERVED_RECORD_FIELDS,
+    schedule: None,
 };
 static RECORD_ZERO: RecordDefinition = RecordDefinition {
     kind: 0,
@@ -421,6 +530,7 @@ static RECORD_ZERO: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: RECORD_FIELDS_A,
     reserved_fields: &[],
+    schedule: None,
 };
 static RECORD_USER_MAX: RecordDefinition = RecordDefinition {
     kind: crate::USER_KIND_MAX,
@@ -431,6 +541,7 @@ static RECORD_USER_MAX: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: RECORD_FIELDS_A,
     reserved_fields: &[],
+    schedule: None,
 };
 static RECORD_SYSTEM_MIN: RecordDefinition = RecordDefinition {
     kind: crate::SYSTEM_KIND_MIN,
@@ -441,6 +552,7 @@ static RECORD_SYSTEM_MIN: RecordDefinition = RecordDefinition {
     canonical_indexes: &[],
     fields: RECORD_FIELDS_A,
     reserved_fields: &[],
+    schedule: None,
 };
 static COMMAND_A: CommandDefinition = CommandDefinition { kind: 10, name: "CmdA", version: 1, fields: COMMAND_FIELDS };
 static COMMAND_A_ALT: CommandDefinition =
@@ -528,6 +640,7 @@ fn schema_registry_record_fingerprint_changes_with_decimal_scale() {
         canonical_indexes: &[],
         fields: DECIMAL_FIELDS_SCALE_2,
         reserved_fields: &[],
+        schedule: None,
     };
     let scale_6 = RecordDefinition { fields: DECIMAL_FIELDS_SCALE_6, ..scale_2 };
 
@@ -601,6 +714,7 @@ fn decimal_field_is_generic_unique_key_eligible_and_checks_payload_length() {
         canonical_indexes: &[],
         fields: DECIMAL_FIELDS_SCALE_2,
         reserved_fields: &[],
+        schedule: None,
     };
     let registry = SchemaRegistry::new(Version::new(1, 0), &[record], &[], &[], &[]);
 
@@ -624,6 +738,7 @@ fn decimal_field_canonical_index_preserves_signed_order() {
         canonical_indexes: DECIMAL_INDEX,
         fields: DECIMAL_FIELDS_SCALE_2,
         reserved_fields: &[],
+        schedule: None,
     };
     let registry = SchemaRegistry::new(Version::new(1, 0), &[record], &[], &[], &[]);
     let negative = registry
@@ -669,6 +784,7 @@ fn canonical_index_generic_encoder_accepts_64_byte_key_boundary() {
         canonical_indexes: FIXED_64_INDEX,
         fields: FIXED_64_FIELDS,
         reserved_fields: &[],
+        schedule: None,
     };
     let registry = SchemaRegistry::new(Version::new(1, 0), &[record], &[], &[], &[]);
     let mut data = vec![0u8; 66];

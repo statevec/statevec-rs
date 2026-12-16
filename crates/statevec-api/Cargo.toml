@@ -16,7 +16,11 @@ statevec_model.workspace = true
 [dev-dependencies]
 smallvec.workspace = true
 test-case = "3.3.1"
+trybuild.workspace = true
 
 [[example]]
 name = "core_minimal"
 crate-type = ["cdylib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(statevec_internal_tests)'] }

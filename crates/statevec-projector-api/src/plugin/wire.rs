@@ -20,7 +20,12 @@ pub mod recovery_tag {
     pub const HISTORY_FROM_GENESIS: u32 = 0;
     pub const HISTORY_FROM_OFFSET: u32 = 1;
     pub const LATEST_STATE: u32 = 2;
+    /// Continuous history from the engine state at the carried offset; only
+    /// between a module and a host that negotiated `CONTINUOUS_STATE_CAPABILITY`.
+    pub const HISTORY_WITH_STATE: u32 = 3;
 }
+// `SvProjectorStart::initialization`: what the worker does before entries.
+vocabulary!(start_initialization { DELIVER_ENTRIES=0, REBUILD=1, CONTINUOUS_STATE=2 });
 pub mod recovery_mode {
     pub const CONTINUOUS_HISTORY: u32 = 1;
     pub const LATEST_STATE_ONLY: u32 = 2;

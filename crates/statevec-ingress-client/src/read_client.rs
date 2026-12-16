@@ -7,8 +7,11 @@ use crate::client::{
     BATCH_CLIENT_LIFETIME_MAX_MS, BatchIoWorker, ClientError, ClientEvent, ClientResult, ClockReadError, DrivenClient,
     MonotonicMillis, next_batch_connection_id, next_batch_request_id, partial_reply_timeout,
 };
-pub use ingress_api::stream_batch::{IngressRefusal, ReadAnswer, ReadRecord};
-use ingress_api::stream_batch::{IncompleteFrame, ReadOutcome, ReadReply, ReadRequest};
+pub use statevec_ingress_api::stream_batch::{IngressRefusal, ReadAnswer, ReadRecord};
+use statevec_ingress_api::stream_batch::{
+    IncompleteFrame, StreamStatusAnswer, StreamStatusReply, StreamStatusRequest, ReadOutcome, ReadReply, ReadRequest,
+};
+pub use statevec_frame::stream_batch_protocol::{BatchSubmitRefusal, ReplyObservation};
 pub use statevec_frame::read_protocol::{CLIENT_READ_LIMITS, ReadKey, ReadObservation, ReadRefusal, ReadRole};
 use statevec_frame::stream_batch_protocol::RequestContext;
 use std::net::SocketAddr;
@@ -33,6 +36,14 @@ pub enum ReadSession {
 pub struct ReadQuery {
     pub keys: Vec<ReadKey>,
     pub min_applied_tx_seq: Option<u64>,
+}
+
+/// A new writer asks at floor zero. Recovery retains the requested floor
+/// and can only observe a position, including on an unused stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamStatusQuery {
+    stream_id: statevec_frame::StreamId,
+    recovery_floor: Option<u64>,
 }
 
 /// Correlation for one accepted read. It holds no custody.
@@ -79,6 +90,19 @@ pub enum ReadEventResult {
     /// The session stopped first: an explicit stop or an unusable clock.
     #[non_exhaustive]
     Stopped { handle: ReadHandle, cause: ClientError },
+    /// This node observed sequence one. Persist the cursor before the first batch.
+    #[non_exhaustive]
+    StreamStarted { handle: ReadHandle, cursor: crate::StreamCursor, observation: ReplyObservation },
+    /// The observed stream already has an applied batch.
+    #[non_exhaustive]
+    StreamInUse { handle: ReadHandle, next_sequence: u64, observation: ReplyObservation },
+    /// A status read used to reconcile a journal-loss marker.
+    #[non_exhaustive]
+    RecoveryPosition { handle: ReadHandle, position: crate::RecoveryPosition },
+    /// The node refused the status request, such as `Unauthorized` for the
+    /// operator stream. No other endpoint answers differently.
+    #[non_exhaustive]
+    StreamStatusRefused { handle: ReadHandle, reason: BatchSubmitRefusal, observation: Option<ReplyObservation> },
 }
 pub use ReadEventResult as ReadEvent;
 
@@ -90,7 +114,11 @@ impl ReadEventResult {
             | Self::IngressProtocolUnsupported { handle, .. }
             | Self::IngressKindUnsupported { handle, .. }
             | Self::DeadlineExceeded { handle, .. }
-            | Self::Stopped { handle, .. } => *handle,
+            | Self::Stopped { handle, .. }
+            | Self::StreamStarted { handle, .. }
+            | Self::StreamInUse { handle, .. }
+            | Self::RecoveryPosition { handle, .. }
+            | Self::StreamStatusRefused { handle, .. } => *handle,
         }
     }
 }
@@ -168,12 +196,18 @@ enum ReadAttempt {
     },
 }
 
+/// The accepted request; every attempt sends exactly this.
+#[derive(Debug)]
+enum PendingQuery {
+    // The original keys and the minimum fixed at acceptance.
+    Read(ReadQuery),
+    Status(StreamStatusQuery),
+}
+
 #[derive(Debug)]
 struct PendingRead {
     handle: ReadHandle,
-    // The original keys and the minimum fixed at acceptance: every attempt
-    // sends exactly these.
-    query: ReadQuery,
+    query: PendingQuery,
     deadline: MonotonicMillis,
     attempt: ReadAttempt,
     // Endpoints that refused or failed in the current round, and how many of
@@ -300,7 +334,7 @@ impl IngressReadOwner {
                 min_applied_tx_seq: query.min_applied_tx_seq,
                 keys: query.keys.clone(),
             };
-            ingress_api::stream_batch::encode_read_request(
+            statevec_ingress_api::stream_batch::encode_read_request(
                 &request,
                 self.maximum_frame_bytes as usize,
                 CLIENT_READ_LIMITS,
@@ -316,17 +350,66 @@ impl IngressReadOwner {
             Ok(values) => values,
             Err(reason) => return Err(ReadRefused { reason, query }),
         };
-        let handle = ReadHandle(self.state.next_handle);
-        self.state.next_handle = next;
         let minimum = match self.session {
             ReadSession::Independent => query.min_applied_tx_seq,
             ReadSession::Floor => query
                 .min_applied_tx_seq
                 .max(NonZeroU64::new(self.state.floor).map(NonZeroU64::get)),
         };
+        let query = ReadQuery { keys: query.keys, min_applied_tx_seq: minimum };
+        Ok(self.accept(PendingQuery::Read(query), deadline, next, now))
+    }
+
+    /// Start a newly allocated business stream if this node sees sequence one.
+    pub fn try_start_stream(&mut self, stream_id: u32, timeout_millis: u64) -> Result<ReadHandle, ClientError> {
+        self.request_stream_status(stream_id, None, timeout_millis)
+    }
+
+    /// Read applied progress for a recovery marker. The result grants no business cursor.
+    pub fn try_read_recovery_position(
+        &mut self, stream_id: u32, min_applied: u64, timeout_millis: u64,
+    ) -> Result<ReadHandle, ClientError> {
+        self.request_stream_status(stream_id, Some(min_applied), timeout_millis)
+    }
+
+    fn request_stream_status(
+        &mut self, stream_id: u32, recovery_floor: Option<u64>, timeout_millis: u64,
+    ) -> Result<ReadHandle, ClientError> {
+        let sample = (self.clock)();
+        let now = self.checked_read_time(sample)?;
+        self.expire_read(now);
+        validate_read_state(&self.state, self.endpoints.len())?;
+        if self.stopped() {
+            return Err(ClientError::Stopped);
+        }
+        if self.state.slot.is_some() {
+            return Err(ClientError::Full);
+        }
+        let stream_id = statevec_frame::StreamId::business(stream_id).ok_or(ClientError::InvalidStream)?;
+        let open = StreamStatusQuery { stream_id, recovery_floor };
+        if !(1..=BATCH_CLIENT_LIFETIME_MAX_MS).contains(&timeout_millis) {
+            return Err(ClientError::InvalidLimit);
+        }
+        self.encode_stream_status(open, NonZeroU64::MIN)?;
+        let deadline = now
+            .checked_add(timeout_millis)
+            .map_err(|source| ClientError::InvalidTime { source })?;
+        let next = next_batch_request_id(self.state.next_handle)?;
+        Ok(self.accept(PendingQuery::Status(open), deadline, next, now))
+    }
+
+    fn accept(
+        &mut self,
+        query: PendingQuery,
+        deadline: MonotonicMillis,
+        next: NonZeroU64,
+        now: MonotonicMillis,
+    ) -> ReadHandle {
+        let handle = ReadHandle(self.state.next_handle);
+        self.state.next_handle = next;
         self.state.slot = Some(ReadSlot::Pending(Box::new(PendingRead {
             handle,
-            query: ReadQuery { keys: query.keys, min_applied_tx_seq: minimum },
+            query,
             deadline,
             attempt: ReadAttempt::Unsent { not_before: now },
             round_visits: 0,
@@ -334,7 +417,17 @@ impl IngressReadOwner {
             round_wait_millis: self.retry_millis,
             last_refusal: None,
         })));
-        Ok(handle)
+        handle
+    }
+
+    fn encode_stream_status(&self, open: StreamStatusQuery, request_id: NonZeroU64) -> Result<Vec<u8>, ClientError> {
+        let request = StreamStatusRequest {
+            context: self.context(request_id),
+            stream_id: open.stream_id,
+            min_applied: open.recovery_floor.unwrap_or(0),
+        };
+        statevec_ingress_api::stream_batch::encode_stream_status_request(&request, self.maximum_frame_bytes as usize)
+            .map_err(|source| ClientError::ReadFrame { source })
     }
 
     /// Raise the session floor to a write's `tx_seq`, such as a `Completed`
@@ -349,6 +442,10 @@ impl IngressReadOwner {
             }
             ReadSession::Floor => ReadFloorResult::Unchanged { floor: self.state.floor },
         }
+    }
+
+    pub(crate) fn deployment(&self) -> crate::DeploymentIdentity {
+        crate::DeploymentIdentity::new(self.cluster_identity, self.genesis_identity, self.execution_lineage)
     }
 
     /// Take the accepted read's outcome. This is the only release of the slot.
@@ -384,7 +481,7 @@ impl IngressReadOwner {
         {
             return Err((stream, ClientError::NotConnected));
         }
-        let reader = match ingress_api::stream_batch::FrameReader::read_replies(self.maximum_frame_bytes as usize) {
+        let reader = match statevec_ingress_api::stream_batch::FrameReader::read_replies(self.maximum_frame_bytes as usize) {
             Ok(reader) => reader,
             Err(source) => return Err((stream, ClientError::BatchRead { source })),
         };
@@ -737,65 +834,132 @@ impl IngressReadOwner {
         event: ClientEvent,
         now: MonotonicMillis,
     ) -> Option<ClientResult> {
-        let ReadConnection::Connected { operation_id: current, first_unanswered, .. } = self.state.connection else {
+        let ReadConnection::Connected { operation_id: current, .. } = self.state.connection else {
             return None;
         };
         if current != operation_id {
             return None; // A retired connection's frame completes nothing.
         }
         let maximum = self.maximum_frame_bytes as usize;
+        // A connection carries read and open replies, and a late reply of an
+        // earlier attempt may be of either kind: decode by the frame's own
+        // kind, drop a reply to an earlier request, and only then join it to
+        // the pending query.
+        let open = match &event {
+            ClientEvent::Read { result: Ok(bytes), .. } => statevec_ingress_api::stream_batch::is_stream_status_reply(bytes),
+            ClientEvent::VerifiedRead { frame, .. } => frame.is_stream_status_reply(),
+            _ => false,
+        };
+        if open {
+            let decoded = match event {
+                ClientEvent::Read { result: Ok(bytes), .. } => {
+                    statevec_ingress_api::stream_batch::decode_stream_status_reply(&bytes, maximum)
+                }
+                ClientEvent::VerifiedRead { frame, .. } => frame.decode_stream_status_reply(maximum),
+                event => return self.unread_reply(operation_id, event, now),
+            };
+            let reply = match decoded {
+                Ok(reply) => reply,
+                Err(source) => return self.decode_failure(operation_id, source, now),
+            };
+            match self.joins_current(operation_id, reply.context) {
+                None => return None,
+                Some(joined) if !joined || !self.answers_stream_status(&reply) => {
+                    return self.read_reply_fault(operation_id, ClientError::ReadReplyMismatch, now);
+                }
+                Some(_) => self.confirm_read_exchange(),
+            }
+            self.settle_stream_status(reply, now);
+            return None;
+        }
         let decoded = match event {
-            ClientEvent::Read { result: Err(source), .. } => return self.read_reply_fault(operation_id, ClientError::BatchRead { source }, now),
-            ClientEvent::Read { result: Ok(bytes), .. } => ingress_api::stream_batch::decode_read_reply(&bytes, maximum, CLIENT_READ_LIMITS),
+            ClientEvent::Read { result: Ok(bytes), .. } => {
+                statevec_ingress_api::stream_batch::decode_read_reply(&bytes, maximum, CLIENT_READ_LIMITS)
+            }
             ClientEvent::VerifiedRead { frame, .. } => frame.decode_read_reply(maximum, CLIENT_READ_LIMITS),
-            event => return Some(ClientResult::DriveRejected { event, cause: ClientError::InvalidEvent }),
+            event => return self.unread_reply(operation_id, event, now),
         };
         let reply = match decoded {
             Ok(reply) => reply,
-            Err(source) => {
-                if let Some(refusal) = source.ingress_refusal() {
-                    let Some(PendingRead {
-                        handle, attempt: ReadAttempt::Sent { operation_id: sent, request_id, wire_tags, .. }, ..
-                    }) = self.pending() else {
-                        return None;
-                    };
-                    if *sent != operation_id || !crate::matches_refusal(*request_id, *wire_tags, refusal, first_unanswered) {
-                        return None;
-                    }
-                    let handle = *handle;
-                    let protocol = matches!(source, ingress_api::stream_batch::FrameError::IngressProtocolUnsupported { .. });
-                    self.state.slot = Some(ReadSlot::Terminal(if protocol {
-                        ReadEvent::IngressProtocolUnsupported { handle, refusal }
-                    } else {
-                        ReadEvent::IngressKindUnsupported { handle, refusal }
-                    }));
-                    self.confirm_read_exchange();
-                    if protocol {
-                        // The peer closes after a protocol refusal. Retire this socket before the next read.
-                        self.read_connection_fault(now);
-                    }
-                    return None;
-                }
-                return self.read_reply_fault(operation_id, ClientError::ReadFrame { source }, now);
-            }
+            Err(source) => return self.decode_failure(operation_id, source, now),
         };
-        let expected = match self.pending() {
-            Some(PendingRead { attempt: ReadAttempt::Sent { operation_id: sent, request_id, .. }, .. })
-                if *sent == operation_id && *request_id == reply.context.request_id =>
-            {
-                *request_id
+        match self.joins_current(operation_id, reply.context) {
+            None => return None,
+            Some(joined) if !joined || !self.answers_query(&reply) => {
+                return self.read_reply_fault(operation_id, ClientError::ReadReplyMismatch, now);
             }
-            // A reply to an earlier attempt or read never completes this one.
-            _ => return None,
-        };
-        if reply.context != self.context(expected) || !self.answers_query(&reply) {
-            return self.read_reply_fault(operation_id, ClientError::ReadReplyMismatch, now);
+            Some(_) => self.confirm_read_exchange(),
         }
-        // Only the current attempt's reply shows the endpoint serving again,
-        // as the batch owner resets on its current exchange.
-        self.confirm_read_exchange();
         self.settle_reply(reply, now);
         None
+    }
+
+    /// A read event without reply bytes: the connection's read failure, or an
+    /// event this owner never requested.
+    fn unread_reply(&mut self, operation_id: u64, event: ClientEvent, now: MonotonicMillis) -> Option<ClientResult> {
+        match event {
+            ClientEvent::Read { result: Err(source), .. } => {
+                self.read_reply_fault(operation_id, ClientError::BatchRead { source }, now)
+            }
+            event => Some(ClientResult::DriveRejected { event, cause: ClientError::InvalidEvent }),
+        }
+    }
+
+    /// A reply that did not decode: a frozen refusal settles the attempt it
+    /// matches by wire tags; any other frame faults the connection.
+    fn decode_failure(
+        &mut self,
+        operation_id: u64,
+        source: statevec_ingress_api::stream_batch::FrameError,
+        now: MonotonicMillis,
+    ) -> Option<ClientResult> {
+        let Some(refusal) = source.ingress_refusal() else {
+            return self.read_reply_fault(operation_id, ClientError::ReadFrame { source }, now);
+        };
+        let ReadConnection::Connected { first_unanswered, .. } = self.state.connection else {
+            return None;
+        };
+        let Some(PendingRead {
+            handle,
+            attempt: ReadAttempt::Sent { operation_id: sent, request_id, wire_tags, .. },
+            ..
+        }) = self.pending()
+        else {
+            return None;
+        };
+        if *sent != operation_id || !crate::matches_refusal(*request_id, *wire_tags, refusal, first_unanswered) {
+            return None;
+        }
+        let handle = *handle;
+        let protocol = matches!(source, statevec_ingress_api::stream_batch::FrameError::IngressProtocolUnsupported { .. });
+        self.state.slot = Some(ReadSlot::Terminal(if protocol {
+            ReadEvent::IngressProtocolUnsupported { handle, refusal }
+        } else {
+            ReadEvent::IngressKindUnsupported { handle, refusal }
+        }));
+        self.confirm_read_exchange();
+        if protocol {
+            // The peer closes after a protocol refusal. Retire this socket before the next read.
+            self.read_connection_fault(now);
+        }
+        None
+    }
+
+    /// Whether a decoded reply answers the current attempt: `None` for a
+    /// reply to an earlier attempt or read, which never completes this one;
+    /// otherwise whether its whole context is the attempt's. Only the
+    /// current attempt's reply shows the endpoint serving again, as the
+    /// batch owner resets on its current exchange.
+    fn joins_current(&mut self, operation_id: u64, replied: RequestContext) -> Option<bool> {
+        match self.pending() {
+            Some(PendingRead { attempt: ReadAttempt::Sent { operation_id: sent, request_id, .. }, .. })
+                if *sent == operation_id && *request_id == replied.request_id =>
+            {
+                let expected = *request_id;
+                Some(replied == self.context(expected))
+            }
+            _ => None,
+        }
     }
 
     fn confirm_read_exchange(&mut self) {
@@ -819,7 +983,7 @@ impl IngressReadOwner {
     /// An answer holds the observation, one entry per key at or above the
     /// minimum, and each found record has its key's kind (and sys_id).
     fn answers_query(&mut self, reply: &ReadReply) -> bool {
-        let Some(read) = self.pending() else { return false };
+        let Some(PendingRead { query: PendingQuery::Read(query), .. }) = self.pending() else { return false };
         let ReadOutcome::Answered(answer) = &reply.outcome else { return true };
         let found_matches = |(key, record): (&ReadKey, &Option<ReadRecord>)| match (key, record) {
             (_, None) => true,
@@ -827,12 +991,50 @@ impl IngressReadOwner {
             (ReadKey::UniqueKey { kind, .. }, Some(record)) => record.kind == *kind,
         };
         reply.observation.is_some()
-            && answer.records.len() == read.query.keys.len()
-            && read
-                .query
-                .min_applied_tx_seq
-                .is_none_or(|minimum| answer.applied_tx_seq >= minimum)
-            && read.query.keys.iter().zip(&answer.records).all(found_matches)
+            && answer.records.len() == query.keys.len()
+            && query.min_applied_tx_seq.is_none_or(|minimum| answer.applied_tx_seq >= minimum)
+            && query.keys.iter().zip(&answer.records).all(found_matches)
+    }
+
+    /// An open's answer names the requested stream, and an applied answer
+    /// comes from a state at or above the open's minimum.
+    fn answers_stream_status(&mut self, reply: &StreamStatusReply) -> bool {
+        let Some(PendingRead { query: PendingQuery::Status(open), .. }) = self.pending() else { return false };
+        let applied = match reply.answer {
+            StreamStatusAnswer::Status { .. } => reply
+                .observation
+                .is_some_and(|observed| observed.applied_index() >= open.recovery_floor.unwrap_or(0)),
+            StreamStatusAnswer::Unavailable | StreamStatusAnswer::Refused(_) => true,
+        };
+        reply.stream_id == open.stream_id && applied
+    }
+
+    /// An applied answer or a refusal ends the open; an unavailable node is
+    /// one visit, as a read's endpoint-specific refusal.
+    fn settle_stream_status(&mut self, reply: StreamStatusReply, now: MonotonicMillis) {
+        let Some(PendingRead { handle, query: PendingQuery::Status(status), .. }) = self.pending() else { return };
+        let handle = *handle;
+        let event = match (reply.answer, reply.observation) {
+            (StreamStatusAnswer::Status { next_sequence }, Some(observation)) => {
+                if status.recovery_floor.is_some() {
+                    let position = crate::RecoveryPosition::observed(
+                        self.genesis_identity, reply.stream_id, next_sequence, observation.applied_index(),
+                    );
+                    ReadEvent::RecoveryPosition { handle, position }
+                } else if next_sequence == 1 {
+                    let cursor = crate::StreamCursor::opened(self.genesis_identity, reply.stream_id, observation.applied_index());
+                    ReadEvent::StreamStarted { handle, cursor, observation }
+                } else {
+                    ReadEvent::StreamInUse { handle, next_sequence, observation }
+                }
+            }
+            (StreamStatusAnswer::Refused(reason), observation) => ReadEvent::StreamStatusRefused { handle, reason, observation },
+            // The codec admits no applied answer without its observation.
+            (StreamStatusAnswer::Unavailable, _) | (_, None) => {
+                return self.rotate(ReadRefusal::Unavailable, None, now);
+            }
+        };
+        self.state.slot = Some(ReadSlot::Terminal(event));
     }
 
     /// The refusal-handling table.
@@ -889,7 +1091,7 @@ impl IngressReadOwner {
             return Some(diagnostic);
         }
         let cause = ClientError::BatchRead {
-            source: ingress_api::stream_batch::ReadError::Io { source: std::io::ErrorKind::TimedOut.into() },
+            source: statevec_ingress_api::stream_batch::ReadError::Io { source: std::io::ErrorKind::TimedOut.into() },
         };
         Some(ClientResult::ConnectionFault { operation_id, cause })
     }
@@ -944,17 +1146,22 @@ impl IngressReadOwner {
                 Some(ReadSlot::Pending(read)) => read,
                 _ => unreachable!("advance requires a pending read"),
             };
-            let request = ReadRequest {
-                context: self.context(request_id),
-                min_applied_tx_seq: read.query.min_applied_tx_seq,
-                keys: read.query.keys.clone(),
+            let bytes = match &read.query {
+                PendingQuery::Read(query) => {
+                    let request = ReadRequest {
+                        context: self.context(request_id),
+                        min_applied_tx_seq: query.min_applied_tx_seq,
+                        keys: query.keys.clone(),
+                    };
+                    statevec_ingress_api::stream_batch::encode_read_request(
+                        &request,
+                        self.maximum_frame_bytes as usize,
+                        CLIENT_READ_LIMITS,
+                    )
+                    .map_err(|source| ClientError::ReadFrame { source })?
+                }
+                PendingQuery::Status(open) => self.encode_stream_status(*open, request_id)?,
             };
-            let bytes = ingress_api::stream_batch::encode_read_request(
-                &request,
-                self.maximum_frame_bytes as usize,
-                CLIENT_READ_LIMITS,
-            )
-            .map_err(|source| ClientError::ReadFrame { source })?;
             let wire_tags = crate::encoded_wire_tags(&bytes).map_err(|source| ClientError::ReadFrame { source })?;
             Ok((next, reply_by, bytes, wire_tags))
         })();
@@ -1080,6 +1287,5 @@ fn validate_read_state(state: &ReadState, endpoints: usize) -> Result<(), Client
     if connection && read { Ok(()) } else { Err(ClientError::ReadStateInvariant) }
 }
 
-#[cfg(test)]
-#[path = "ut_read_client.rs"]
-mod ut_read_client;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/ingress/read_client_tests.rs"));

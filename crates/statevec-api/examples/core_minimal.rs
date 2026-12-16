@@ -1,5 +1,5 @@
 //! Minimal rule-free plugin. Build with:
-//! cargo build -p statevec-api --example core_minimal
+//! tools/sv-core-check/sv-core-build -p statevec-api --example core_minimal
 //! This demonstrates packaging, not a durable host or a business application.
 //! Its schema declares no command, so the SDK's preflight refuses every one.
 use statevec_api::plugin::*;

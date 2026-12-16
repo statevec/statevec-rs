@@ -277,11 +277,17 @@ pub(super) fn new(table: &SvProjectorHost, query: Option<&SvEngineQueryHost>, ra
     validate_host(table, query)?;
     let (startup, initialization) = super::inputs::startup(raw)?;
     let required = PROJECTOR_BASE_CAPABILITIES | match initialization {
-        crate::StartInstruction::DeliverEntries => CONTINUOUS_HISTORY_CAPABILITY,
+        crate::StartInstruction::DeliverEntries | crate::StartInstruction::ContinuousState { .. } => CONTINUOUS_HISTORY_CAPABILITY,
         crate::StartInstruction::Rebuild { .. } => LATEST_STATE_CAPABILITY,
     };
     if table.h.required_caps != required || table.h.provided_caps & required != required {
         return Err(A::UnsupportedCapabilities { required });
+    }
+    // Only a host that offers the continuous state may instruct it; its
+    // `required_caps` stay those of continuous history.
+    if matches!(initialization, crate::StartInstruction::ContinuousState { .. })
+        && table.h.provided_caps & CONTINUOUS_STATE_CAPABILITY == 0 {
+        return Err(A::UnsupportedCapabilities { required: CONTINUOUS_STATE_CAPABILITY });
     }
     let projector_id = crate::ProjectorId::new(raw.projector_id.decode()?).map_err(|_| A::InvalidHandle)?;
     Ok(Self { table: *table, projector_id, frame: Mutex::new(Held::default()), state: Mutex::new(Held::default()), abandoned: std::sync::atomic::AtomicBool::new(false), replies: Mutex::new([ReplySlot::Free; 4]), query: query.copied(), queries: Mutex::new([ReplySlot::Free; 4]), completion: Mutex::new(SvProjectorCompletion::EMPTY), observation: super::observation::WorkerObservation::new(), startup, initialization })

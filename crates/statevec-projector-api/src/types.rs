@@ -133,6 +133,9 @@ pub enum SupportedHistoryModes {
 pub enum StartInstruction {
     DeliverEntries,
     Rebuild { target: u64 },
+    /// Read the engine state at `target`, the requested offset, then receive
+    /// entries from `target + 1` with continuous tokens.
+    ContinuousState { target: u64 },
 }
 
 /// Native owner's refusal of a control request. It never changes store durability.

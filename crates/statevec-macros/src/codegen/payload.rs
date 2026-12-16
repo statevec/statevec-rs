@@ -206,6 +206,15 @@ pub(crate) fn expand_payload(
     } else {
         let fc = field_count;
         let offset_stmts = gen_offset_stmts(&parsed_fields);
+        // Keep each validated view so a getter never rescans the field.
+        let mut views = Vec::new();
+        let mut view_fields = Vec::new();
+        for (i, field) in parsed_fields.iter().enumerate().filter(|(_, f)| f.repeated) {
+            let view = format_ident!("__sv_repeated_{i}");
+            let element = payload_element_type(field);
+            views.push(view.clone());
+            view_fields.push(quote! { #view: ::statevec::__private::model::RepeatedScalar<'a, #element> });
+        }
         let getters: Vec<_> = parsed_fields
             .iter()
             .enumerate()
@@ -216,13 +225,14 @@ pub(crate) fn expand_payload(
             pub struct #access_name<'a> {
                 data: &'a [u8],
                 offsets: [u32; #fc],
+                #( #view_fields, )*
             }
 
             impl<'a> #access_name<'a> {
                 pub fn try_new(data: &'a [u8]) -> ::core::result::Result<Self, ::statevec::__private::model::AccessError> {
                     let mut offsets = [0u32; #fc];
                     #( #offset_stmts )*
-                    ::core::result::Result::Ok(Self { data, offsets })
+                    ::core::result::Result::Ok(Self { data, offsets, #( #views, )* })
                 }
 
                 pub fn new(data: &'a [u8]) -> Self {
@@ -586,15 +596,11 @@ pub(crate) fn gen_payload_getter_var(f: &PayloadField, idx: usize) -> proc_macro
     let ty = &f.ty;
     if f.repeated {
         let element = payload_element_type(f);
+        let view = format_ident!("__sv_repeated_{idx}");
         return quote! {
             #[inline(always)]
             pub fn #ident(&self) -> ::statevec::__private::model::RepeatedScalar<'_, #element> {
-                let (values, _) = ::statevec::__private::model::read_repeated_scalar::<#element>(
-                    self.data,
-                    self.offsets[#idx] as usize,
-                )
-                .expect("payload access");
-                values
+                self.#view
             }
         };
     }
@@ -694,8 +700,9 @@ pub(crate) fn gen_offset_stmts(fields: &[PayloadField]) -> Vec<proc_macro2::Toke
                 if f.repeated {
                     let element = payload_element_type(f);
                     let max = f.element_count_max;
+                    let view = format_ident!("__sv_repeated_{i}");
                     stmts.push(quote! {
-                        let mut __cursor = ::statevec::__private::model::validate_repeated_scalar::<#element>(data, #co, #max)?;
+                        let (#view, mut __cursor) = ::statevec::__private::model::read_repeated_scalar_bounded::<#element>(data, #co, #max)?;
                     });
                 } else {
                     stmts.push(quote! {
@@ -714,8 +721,10 @@ pub(crate) fn gen_offset_stmts(fields: &[PayloadField]) -> Vec<proc_macro2::Toke
                 if f.repeated {
                     let element = payload_element_type(f);
                     let max = f.element_count_max;
+                    let view = format_ident!("__sv_repeated_{i}");
                     stmts.push(quote! {
-                        __cursor = ::statevec::__private::model::validate_repeated_scalar::<#element>(data, __cursor, #max)?;
+                        let (#view, __next) = ::statevec::__private::model::read_repeated_scalar_bounded::<#element>(data, __cursor, #max)?;
+                        __cursor = __next;
                     });
                 } else {
                     stmts.push(quote! {

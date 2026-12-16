@@ -3,11 +3,11 @@
 
 /// Maximum commands that release 1 can encode or replay in one stream batch.
 pub const BATCH_COMMAND_CEILING: u16 = 2048;
-/// Largest representable live engine extent (2^19 pages of 64 KiB).
-pub const PAGE_MEMORY_CEILING_BYTES: u64 = 32 << 30;
 
 pub const FORMAT_LEVEL: u16 = 1;
 pub const PROTOCOL_NUMBER: u16 = 1;
+pub const DECLARATION_FORMAT: &str = "statevec.package-declaration";
+pub const MAX_CORE_REVISION_BYTES: usize = 4096;
 pub const FROZEN_WIRE_NUMBER: u16 = 0;
 
 pub const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");

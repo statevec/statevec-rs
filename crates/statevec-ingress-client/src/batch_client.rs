@@ -11,6 +11,17 @@ pub const BATCH_CLIENT_LIFETIME_MIN_MS: u64 = 2;
 pub const BATCH_CLIENT_LIFETIME_MAX_MS: u64 = statevec_frame::stream_batch_protocol::MAX_BATCH_LIFETIME_MILLIS;
 pub const BATCH_CLIENT_LIFETIME_DEFAULT_MS: u64 = 120_000;
 
+/// Check a new batch against the writer's command count and complete request byte limit.
+/// Applications can borrow the batch before persisting it, without opening a session.
+/// Exact fits are accepted. The writer checks stream position and admission when submitted.
+pub fn check_batch_size(
+    batch: &ClientStreamBatch,
+    maximum_commands: usize,
+    maximum_frame_bytes: usize,
+) -> Result<(), ClientError> {
+    adapter::batch_frame_bytes(batch, maximum_commands, maximum_frame_bytes).map(|_| ())
+}
+
 /// Shared correlation only, not a local admission or completion certificate.
 /// Editing a returned copy cannot change the owner's slot or release custody.
 pub use statevec_frame::stream_batch_protocol::ReplyBinding as BatchHandle;
@@ -231,6 +242,17 @@ impl SubmitDelivery {
             }
         }
     }
+
+    /// The node explicitly refused exactly the sole submission (`NotReady` or
+    /// `Busy`): that attempt was not admitted and never will be, so no
+    /// possibly admissible copy remains exposed. Only an exact `Sole` changes.
+    fn refused(&mut self, operation_id: u64, request_id: NonZeroU64) {
+        if let Self::Sole { operation_id: held, request_id: request } = self {
+            if *held == operation_id && *request == request_id {
+                *self = Self::Unsent;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -248,7 +270,9 @@ enum BatchSlot {
         // The term remains spent after the visit ends.
         last_handover_term: Option<NonZeroU64>,
         handover: Option<(usize, MonotonicMillis, BatchNextExchange)>,
-        /// Visits left in the batch's one discovery episode.
+        /// Discovery visits left for this batch, at most four in total. Only a
+        /// dial spends one: reply progress pauses discovery, and a later silent
+        /// exchange resumes it with the visits left.
         probe_budget: u8,
         // Dispatch/ID history, not delivery: zero / first / later or import.
         submit_transmissions: u8,
@@ -271,6 +295,7 @@ enum BatchNextExchange {
     Reconcile,
     Submit,
 }
+
 impl BatchSlot {
     fn handle(&self) -> BatchHandle {
         match self {
@@ -369,7 +394,7 @@ impl BatchClient {
         {
             return Err((stream, ClientError::NotConnected));
         }
-        let reader = match ingress_api::stream_batch::FrameReader::batch_replies(
+        let reader = match statevec_ingress_api::stream_batch::FrameReader::batch_replies(
             *maximum_frame_bytes as usize,
             usize::from(statevec_frame::release::BATCH_COMMAND_CEILING),
         ) {
@@ -381,8 +406,9 @@ impl BatchClient {
 
     /// Construct a memory-only, initially disconnected session. Starts are
     /// local reservations under exclusive stream use, not server certificates.
-    /// Fresh submit requires a caller-known idle boundary; uncertain originals
-    /// must enter through try_import. No file or socket is opened here.
+    /// Submit fresh work at a caller-known idle boundary. On restart,
+    /// restore the saved cursor and call `try_resume` with the journaled original.
+    /// The caller owns the journal and the driver opens sockets when driven.
     /// All duration arguments are process-local milliseconds. The common frame
     /// cap must fit requests and all replies up to maximum_commands, using the
     /// service's effective max_outcome_encoded_bytes as maximum_outcome_bytes.
@@ -398,9 +424,19 @@ impl BatchClient {
         mut clock: impl FnMut() -> Result<MonotonicMillis, ClockReadError> + Send + 'static,
     ) -> Result<Self, ClientError> {
         let crate::BatchClientSettings {
-            identity, session_incarnation, stream, endpoints, maximum_commands, maximum_frame_bytes,
-            maximum_outcome_bytes, retry, operation_millis, lifetime_millis, unavailable_reply_limit,
+            identity,
+            session_incarnation,
+            cursor,
+            endpoints,
+            maximum_commands,
+            maximum_frame_bytes,
+            maximum_outcome_bytes,
+            retry,
+            operation_millis,
+            lifetime_millis,
+            unavailable_reply_limit,
         } = settings;
+        let stream = cursor.next_input();
         let crate::BatchRetryConfig { retry_millis, handover_retry_millis, raft_tick_millis, routing_poll_millis } = retry;
         let handover_window_millis = raft_tick_millis
             .checked_mul(crate::HANDOVER_WINDOW_TICKS)
@@ -423,6 +459,10 @@ impl BatchClient {
             lifetime_millis,
             unavailable_reply_limit,
         )?;
+        // The cursor's next sequence and applied floor belong to its original history.
+        if cursor.genesis_identity() != identity.genesis_identity() {
+            return Err(ClientError::ForeignCursor);
+        }
         let now = clock().map_err(|source| ClientError::InvalidTime { source })?;
         now.checked_add(lifetime_millis)
             .map_err(|source| ClientError::InvalidTime { source })?;
@@ -436,7 +476,7 @@ impl BatchClient {
                     request_id: NonZeroU64::MIN,
                 },
                 stream,
-                previous_applied_index: 0,
+                previous_applied_index: cursor.floor(),
                 endpoints: endpoints.into_boxed_slice().into_vec(),
                 maximum_commands,
                 maximum_frame_bytes,
@@ -473,25 +513,40 @@ impl BatchClient {
     /// becomes OutcomeUnknown; latched terminals survive. Keep driving to retire
     /// the socket and consume the retained terminal with poll_event.
     pub fn try_submit(&mut self, batch: ClientStreamBatch) -> Result<BatchHandle, BatchRefused> {
-        let ClientState::Batch { clock, .. } = &mut self.state;
-        let now = clock();
-        self.accept_batch(batch, None, 0, now)
+        self.accept_batch(batch, None, 0, BatchNextExchange::Submit)
     }
 
-    /// Import externally reconstructed input, not a new command at an idle
-    /// frontier. The configured position reserves its original start; the caller
-    /// supplies the original cluster/profile and guarantees exclusive stream use.
-    /// A new session cannot erase prior delivery uncertainty or commitment.
-    /// Time failure has the same session-wide stop/retirement side effects as
-    /// try_submit; refusal returns this original and its supplied commitment.
+    /// Directly import an externally reconstructed batch at its original
+    /// position under exclusive stream use. Configure the session with the
+    /// original deployment identity and cursor. An ordinary batch with no saved
+    /// commitment starts with Submit. A marker or a supplied commitment
+    /// starts with Reconcile. Use `try_resume` to recover a pending journal.
+    /// Time failure has the same session-wide stop and retirement effects as
+    /// `try_submit`. Refusal returns this original and its supplied commitment.
     pub fn try_import(
         &mut self,
         batch: ClientStreamBatch,
         committed: Option<EntryBinding>,
     ) -> Result<BatchHandle, BatchRefused> {
-        let ClientState::Batch { clock, .. } = &mut self.state;
-        let now = clock();
-        self.accept_batch(batch, committed, 2, now)
+        let first_exchange = if committed.is_some()
+            || statevec_frame::command::has_recovery_marker_kind(&batch.commands()[0].payload_bytes)
+        {
+            BatchNextExchange::Reconcile
+        } else {
+            BatchNextExchange::Submit
+        };
+        self.accept_batch(batch, committed, 2, first_exchange)
+    }
+
+    /// Resume the original saved before a send. Reconcile its exact bytes first.
+    /// Without a saved commitment, RetryableNext permits submission of that
+    /// same original. A supplied commitment keeps recovery read-only.
+    pub fn try_resume(
+        &mut self,
+        batch: ClientStreamBatch,
+        committed: Option<EntryBinding>,
+    ) -> Result<BatchHandle, BatchRefused> {
+        self.accept_batch(batch, committed, 2, BatchNextExchange::Reconcile)
     }
 
     fn accept_batch(
@@ -499,8 +554,10 @@ impl BatchClient {
         batch: ClientStreamBatch,
         committed: Option<EntryBinding>,
         submit_transmissions: u8,
-        now: Result<MonotonicMillis, ClockReadError>,
+        first_exchange: BatchNextExchange,
     ) -> Result<BatchHandle, BatchRefused> {
+        let ClientState::Batch { clock, .. } = &mut self.state;
+        let now = clock();
         if let Err(reason) = validate_batch_state(&self.state, None, None) {
             return Err(BatchRefused { reason, batch, committed });
         }
@@ -533,7 +590,7 @@ impl BatchClient {
                 return Err(ClientError::NotConnected);
             }
             let first = batch.first_input();
-            if (stream.client_id, stream.stream_id) != (first.client_id, first.stream_id) {
+            if stream.stream_id != first.stream_id {
                 return Err(ClientError::InvalidInput);
             }
             if slot.is_some() {
@@ -550,7 +607,7 @@ impl BatchClient {
             } else {
                 u32::from(statevec_frame::release::BATCH_COMMAND_CEILING)
             };
-            adapter::batch_frame_bytes(&batch, commands, *maximum_frame_bytes)?;
+            check_batch_size(&batch, commands as usize, *maximum_frame_bytes as usize)?;
             if batch.commands().len() > *maximum_commands as usize {
                 // Require room for the original's largest completed reply before taking custody.
                 let reply = statevec_frame::stream_batch_protocol::completed_reply_byte_bound(
@@ -590,7 +647,7 @@ impl BatchClient {
             submit_transmissions,
             delivery: SubmitDelivery::for_admission(submit_transmissions),
             committed,
-            compatibility_exchange: BatchNextExchange::Submit,
+            compatibility_exchange: first_exchange,
             notice: None,
         };
         self.reserve_batch_slot(candidate, next_id).map_err(|(reason, candidate)| {
@@ -645,7 +702,7 @@ impl BatchClient {
             BatchTerminal::NotAdmitted { .. } | BatchTerminal::OutcomeUnknown { .. } => None,
         };
         if let Some(index) = applied {
-            *previous_applied_index = index;
+            *previous_applied_index = (*previous_applied_index).max(index);
             stream.client_seq = event.handle().intent.next_sequence();
         }
         // Removing a sealed terminal cannot add a reservation or change its
@@ -676,6 +733,27 @@ impl BatchClient {
             _ => Ok(*last_now),
         };
         self.drive_batch(event, now)
+    }
+
+    /// The writer's cursor after every consumed terminal. A consumed applied
+    /// terminal (`Applied` or `ExactAppliedResultUnavailable`) has advanced the
+    /// sequence past its batch and raised the floor to its Raft index; persist
+    /// this cursor and clear the pending original in one durable write before
+    /// sending the next batch. Other terminals leave it unchanged.
+    pub fn cursor(&self) -> crate::StreamCursor {
+        let ClientState::Batch { context, stream, previous_applied_index, .. } = &self.state;
+        crate::StreamCursor::restore(
+            context.genesis_identity,
+            stream.stream_id,
+            stream.client_seq,
+            *previous_applied_index,
+        )
+        .expect("the session holds a checked cursor")
+    }
+
+    pub(crate) fn deployment(&self) -> crate::DeploymentIdentity {
+        let ClientState::Batch { context, .. } = &self.state;
+        crate::DeploymentIdentity::new(context.cluster_identity, context.genesis_identity, context.execution_lineage)
     }
 
     /// Latest membership and leader observation obtained during recovery.
@@ -1096,6 +1174,9 @@ fn validate_batch_state(
     } = state;
     if let Some((candidate, next)) = admission {
         if !matches!(connection, BatchConnection::Connected { .. } | BatchConnection::Switching { .. })
+            || matches!(candidate, BatchSlot::Pending {
+                submit_transmissions: 2, batch, committed, compatibility_exchange: BatchNextExchange::Submit, ..
+            } if committed.is_some() || statevec_frame::command::has_recovery_marker_kind(&batch.commands()[0].payload_bytes))
             || slot.is_some()
             || !matches!(
                 candidate,
@@ -1115,7 +1196,6 @@ fn validate_batch_state(
                     attempt: BatchAttempt::Eligible { .. },
                     submit_transmissions: 2,
                     delivery: SubmitDelivery::Uncertain,
-                    compatibility_exchange: BatchNextExchange::Submit,
                     last_handover_term: None,
                     handover: None,
                     probe_budget: ROUTE_PROBE_LIMIT,
@@ -1185,7 +1265,7 @@ fn validate_batch_state(
     }
     if let Some(slot) = slot {
         let handle = slot.handle();
-        if (stream.client_id, stream.stream_id) != (handle.intent.client_id(), handle.intent.stream_id())
+        if stream.stream_id != handle.intent.stream_id()
             || stream.client_seq != handle.intent.first_sequence()
             || handle.context.cluster_identity != context.cluster_identity
             || handle.context.genesis_identity != context.genesis_identity
@@ -1298,12 +1378,10 @@ fn validate_batch_state(
     Ok(())
 }
 
-#[cfg(test)]
-#[path = "ut_batch_client.rs"]
-mod ut_batch_client;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/ingress/batch_client_tests.rs"));
 
-#[cfg(kani)]
-#[path = "kani_submit_delivery.rs"]
-mod kani_submit_delivery;
+#[cfg(all(kani, statevec_internal_tests))]
+include!(env!("STATEVEC_INGRESS_PRIVATE_MODULES"));
 
 include!("batch_reply.rs");

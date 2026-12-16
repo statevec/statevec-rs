@@ -21,6 +21,40 @@ pub const CORE_CANDIDATE_CAPABILITY: u64 = 1 << 5;
 /// Required to distinguish raw create bytes from the unreleased visitor draft.
 pub const CORE_RAW_CREATE_CAPABILITY: u64 = 1 << 6;
 pub const CORE_LIFECYCLE_CAPABILITY: u64 = 1 << 7;
+/// Host transaction tables provide the capped canonical-index prefix scan.
+pub const CORE_INDEX_SCAN_CAPABILITY: u64 = 1 << 8;
+/// Host transaction tables provide an inclusive canonical-index range lookup.
+pub const CORE_INDEX_RANGE_CAPABILITY: u64 = 1 << 9;
+/// Host transaction tables provide the reverse endpoint of an inclusive index range.
+pub const CORE_INDEX_LAST_CAPABILITY: u64 = 1 << 10;
+/// The host can seek strictly before or after an encoded key.
+pub const CORE_INDEX_NEIGHBOR_CAPABILITY: u64 = 1 << 11;
+/// The Core table's `run_due` entry fires due schedule rows. A Core requires it
+/// exactly when `CoreRuntime::DUE` is `Some`, and its schema binds a schedule
+/// table exactly then; the host refuses any disagreement at load.
+pub const CORE_SCHEDULE_CAPABILITY: u64 = 1 << 12;
+/// The Core table has the `1.0.0-rc.2` form. Every Core built for rc.2 or
+/// later requires it. A host refuses a Core table without it as the retired
+/// rc.1 form, whatever its size: a table extended under the rc.1 rule is as
+/// long as an rc.2 table without a schedule. A host before rc.2 does not know
+/// the bit and refuses the Core.
+pub const CORE_RC2_FORM_CAPABILITY: u64 = 1 << 13;
+/// The host's `SvTx` carries a `debug_log` slot. The host sets the bit, and
+/// fills the slot, only for a `run_tx` call while the node captures debug
+/// lines; otherwise the slot is null. A Core provides it but never requires
+/// it: the host refuses a Core whose `required_caps` carry it, since such a
+/// Core would fail while capture is off. An SDK before this bit reads only
+/// the slots before `debug_log`.
+pub const CORE_DEBUG_LOG_CAPABILITY: u64 = 1 << 14;
+/// Bytes of one debug line passed through `SvTx::debug_log`; the SDK cuts a
+/// longer line to its whole-character prefix and sets
+/// [`CORE_DEBUG_LINE_TRUNCATED`].
+pub const CORE_DEBUG_LINE_BYTES: usize = 2048;
+/// `SvTx::debug_log` flag: the message was cut to `CORE_DEBUG_LINE_BYTES`.
+pub const CORE_DEBUG_LINE_TRUNCATED: u32 = 1;
+/// `SvTx::debug_log` flag: formatting failed or panicked; the message is
+/// empty and the line is lost.
+pub const CORE_DEBUG_LINE_FORMAT_FAILED: u32 = 2;
 pub const CORE_BASE_CAPABILITIES: u64 = CORE_REFERENCE_TIME_CAPABILITY
     | CORE_TX_POSITION_CAPABILITY
     | CORE_TYPED_ACCESS_CAPABILITY
@@ -28,8 +62,38 @@ pub const CORE_BASE_CAPABILITIES: u64 = CORE_REFERENCE_TIME_CAPABILITY
     | CORE_INDEX_COUNT_CAPABILITY
     | CORE_RAW_CREATE_CAPABILITY
     | CORE_LIFECYCLE_CAPABILITY;
-pub const CORE_CAPABILITIES: u64 = CORE_BASE_CAPABILITIES | CORE_CANDIDATE_CAPABILITY;
+/// What every SDK-built Core requires of the host's transaction table: the
+/// base interfaces and the four index reads.
+pub const CORE_TX_CAPABILITIES: u64 = CORE_BASE_CAPABILITIES
+    | CORE_INDEX_SCAN_CAPABILITY
+    | CORE_INDEX_RANGE_CAPABILITY
+    | CORE_INDEX_LAST_CAPABILITY
+    | CORE_INDEX_NEIGHBOR_CAPABILITY;
+pub const CORE_CAPABILITIES: u64 = CORE_BASE_CAPABILITIES
+    | CORE_CANDIDATE_CAPABILITY
+    | CORE_INDEX_SCAN_CAPABILITY
+    | CORE_INDEX_RANGE_CAPABILITY
+    | CORE_INDEX_LAST_CAPABILITY
+    | CORE_INDEX_NEIGHBOR_CAPABILITY
+    | CORE_SCHEDULE_CAPABILITY
+    | CORE_RC2_FORM_CAPABILITY
+    | CORE_DEBUG_LOG_CAPABILITY;
 pub const CORE_ENTRY_SYMBOL: &std::ffi::CStr = c"statevec_core_entry";
+
+/// Owned output of one strict key lookup. Only the first `key_len` bytes belong to the key.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SvIndexNeighbor {
+    pub presence: u32,
+    pub key_len: u32,
+    pub sys_id: u64,
+    pub key: [u8; statevec_model::MAX_CANONICAL_INDEX_KEY_BYTES],
+}
+
+impl SvIndexNeighbor {
+    pub const EMPTY: Self =
+        Self { presence: 0, key_len: 0, sys_id: 0, key: [0; statevec_model::MAX_CANONICAL_INDEX_KEY_BYTES] };
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -133,11 +197,23 @@ pub struct SvCore {
     pub preflight_batch: Option<unsafe extern "C" fn(*const c_void, *const SvCommand, u64, *mut u64) -> SvStatus>,
     pub run_tx: Option<unsafe extern "C" fn(*const c_void, *const SvTx, *const SvCommand) -> SvStatus>,
     pub initialize_core: Option<unsafe extern "C" fn(*const c_void, *const SvTx, SvBytes) -> SvStatus>,
-    pub migrate:
-        Option<unsafe extern "C" fn(*const c_void, *const SvMigration, *const [u8; 32], SvBytes) -> SvStatus>,
+    pub migrate: Option<unsafe extern "C" fn(*const c_void, *const SvMigration, *const [u8; 32], SvBytes) -> SvStatus>,
     pub validate_tx_invariants: Option<unsafe extern "C" fn(*const c_void, *const SvCandidate) -> SvStatus>,
     pub destroy_instance: Option<unsafe extern "C" fn(*mut *mut c_void) -> SvStatus>,
     pub destroy_configured: Option<unsafe extern "C" fn(*mut *mut c_void) -> SvStatus>,
+    /// Set exactly when `h.required_caps` carries `CORE_SCHEDULE_CAPABILITY`.
+    /// This slot ends the rc.2 base table; the 128-byte rc.1 table ends before it.
+    pub run_due: Option<unsafe extern "C" fn(*const c_void, *const SvTx, *const SvDueRecord) -> SvStatus>,
+}
+
+/// One schedule row, already deleted in the calling transaction. `data` holds
+/// its bytes from before the delete and is borrowed for the call.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SvDueRecord {
+    pub key: SvKey,
+    pub due_at_ms: u64,
+    pub data: SvBytes,
 }
 
 /// Old records and a separate source-backed target record set. No native Rust object,
@@ -202,6 +278,28 @@ pub struct SvTx {
     pub delete_record: Option<unsafe extern "C" fn(*mut c_void, SvKey, *mut u32) -> SvStatus>,
     pub delete_uk: Option<unsafe extern "C" fn(*mut c_void, u16, u8, SvBytes, *mut u32) -> SvStatus>,
     pub emit_event: Option<unsafe extern "C" fn(*mut c_void, u16, SvBytes) -> SvStatus>,
+    /// Visits at most `cap` keys of a canonical-index prefix in index order.
+    /// `SvWalk.tag` is 0 when fewer than `cap` exist and 1 when `cap` were visited.
+    pub scan_prefix: Option<
+        unsafe extern "C" fn(*const c_void, u16, u8, SvBytes, u64, SvKeyVisitor, *mut c_void, *mut SvWalk) -> SvStatus,
+    >,
+    /// Returns the system id of the least (encoded key, system id) entry in the
+    /// inclusive encoded range and its presence flag.
+    pub first_in_range:
+        Option<unsafe extern "C" fn(*const c_void, u16, u8, SvBytes, SvBytes, *mut u32, *mut u64) -> SvStatus>,
+    /// Returns the system id of the greatest (encoded key, system id) entry in
+    /// the inclusive encoded range and its presence flag.
+    pub last_in_range:
+        Option<unsafe extern "C" fn(*const c_void, u16, u8, SvBytes, SvBytes, *mut u32, *mut u64) -> SvStatus>,
+    /// Direction 0 seeks the previous key, 1 the next. Presence 0/1 means empty/found.
+    pub index_neighbor:
+        Option<unsafe extern "C" fn(*const c_void, u16, u8, u32, SvBytes, *mut SvIndexNeighbor) -> SvStatus>,
+    /// Present with `CORE_DEBUG_LOG_CAPABILITY`. Takes one formatted line,
+    /// valid UTF-8 of at most `CORE_DEBUG_LINE_BYTES`, and its
+    /// `CORE_DEBUG_LINE_*` flags. It returns nothing and never fails the
+    /// transaction: the host counts what it cannot keep. It does not read or
+    /// set the call's failure state.
+    pub debug_log: Option<unsafe extern "C" fn(*mut c_void, SvBytes, u32)>,
 }
 
 #[repr(C)]

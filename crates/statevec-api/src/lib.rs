@@ -14,6 +14,8 @@ use statevec_model::record::{GeneratedRecordAccess, RecordKind, SysId};
 use statevec_model::{CommandDefinition, CommandKind, SchemaRegistry};
 
 mod business_code;
+#[doc(hidden)]
+pub mod debug_line;
 pub mod plugin;
 mod transaction_position;
 pub use business_code::BusinessRejectCode;
@@ -61,6 +63,31 @@ pub enum CanonicalIndexCount {
     Exact(usize),
     /// At least the requested cap exists; the exact count may be larger.
     AtLeast(usize),
+}
+
+/// Direction of a strict neighbor lookup in encoded key order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKeyDirection {
+    Previous,
+    Next,
+}
+
+/// Result of a strict neighbor query on an encoded canonical index key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexNeighbor {
+    /// No distinct key lies on the requested side of the anchor.
+    Empty,
+    /// The encoded key can serve as the anchor for the next lookup.
+    Found { key: statevec_model::KeyBytes, sys_id: SysId },
+}
+
+/// Outcome of a transaction-visible endpoint lookup in an inclusive encoded index range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexRangeEdge {
+    /// No entry lies in the range.
+    Empty,
+    /// The system ID at the requested end of the range, ordered by (encoded key, system ID).
+    Found(SysId),
 }
 
 /// Error returned by plugin transaction execution.
@@ -112,7 +139,36 @@ impl std::error::Error for RuntimePluginUnloadError {}
 /// Engine internals such as `runtime_engine::TxAccess` stay on the host side and
 /// implement this trait through an adapter. Plugin-facing code should depend on
 /// this capability surface instead of any concrete engine transaction type.
+///
+/// A successful single-record read or update calls its visitor exactly once
+/// for a hit and never for a miss. A successful create calls its initializer
+/// exactly once. An error may follow a callback and takes precedence over its result.
 pub trait RuntimeHostContext {
+    /// Looks up the least (encoded key, system id) in `start..=end`, including
+    /// pending writes. Undeclared indexes are errors. Reversed bounds on a declared index have no entries.
+    fn first_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, RuntimeHostError>;
+    /// Looks up the greatest (encoded key, system ID), including pending writes.
+    fn last_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, RuntimeHostError>;
+    /// Find the neighboring distinct key. The anchor need not exist.
+    fn index_neighbor_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        key: &[u8],
+        direction: IndexKeyDirection,
+    ) -> Result<IndexNeighbor, RuntimeHostError>;
     /// Returns the host-supplied transaction reference time in nanoseconds.
     /// Cluster execution keeps it non-decreasing in committed order. Zero is valid.
     fn ref_tx_time_ns_raw(&self) -> Result<u64, ReferenceTimeUnavailable>;
@@ -172,9 +228,33 @@ pub trait RuntimeHostContext {
         cap: usize,
     ) -> Result<CanonicalIndexCount, RuntimeHostError>;
 
-    /// Emits host-side diagnostic text.
-    fn debug_log(&mut self, _message: String) -> Result<(), RuntimeHostError> {
-        Ok(())
+    /// The entry of [`sv_debug!`]; not called directly. Runs `line` only
+    /// while the host captures debug lines.
+    #[doc(hidden)]
+    fn __sv_debug(&mut self, _line: debug_line::DebugLineFormat<'_>) {}
+}
+
+// A raw host takes FnMut. Invoke the typed FnOnce at most once and check
+// the reported outcome only after the host has returned successfully.
+enum HostVisit<F, T> {
+    Waiting(F),
+    Returned(T),
+    Repeated,
+}
+
+impl<F, T> HostVisit<F, T> {
+    fn invoke(&mut self, apply: impl FnOnce(F) -> T) {
+        if let Self::Waiting(callback) = std::mem::replace(self, Self::Repeated) {
+            *self = Self::Returned(apply(callback));
+        }
+    }
+
+    fn finish(self, found: bool) -> Result<Option<T>, RuntimeHostError> {
+        match (self, found) {
+            (Self::Waiting(_), false) => Ok(None),
+            (Self::Returned(value), true) => Ok(Some(value)),
+            _ => Err(RuntimeHostError::new("record callback count disagrees with host result")),
+        }
     }
 }
 
@@ -191,13 +271,11 @@ pub trait RuntimeHostContextExt: RuntimeHostContext {
         R: GeneratedRecordAccess,
         F: FnOnce(R::Access<'_>) -> T,
     {
-        let mut f = Some(f);
-        let mut out = None;
+        let mut visit = HostVisit::Waiting(f);
         let found = self.with_read_typed_raw(R::KIND, sys_id, &mut |data| {
-            let apply = f.take().expect("callback invoked more than once");
-            out = Some(apply(R::wrap(data)));
+            visit.invoke(|apply| apply(R::wrap(data)));
         })?;
-        Ok(found.then_some(out).flatten())
+        visit.finish(found)
     }
 
     /// Read a record by unique key without mutating it.
@@ -211,13 +289,11 @@ pub trait RuntimeHostContextExt: RuntimeHostContext {
         P: AsRef<[u8]>,
         F: FnOnce(R::Access<'_>) -> T,
     {
-        let mut f = Some(f);
-        let mut out = None;
+        let mut visit = HostVisit::Waiting(f);
         let found = self.with_read_typed_by_unique_key_raw(R::KIND, uk.as_ref(), &mut |data| {
-            let apply = f.take().expect("callback invoked more than once");
-            out = Some(apply(R::wrap(data)));
+            visit.invoke(|apply| apply(R::wrap(data)));
         })?;
-        Ok(found.then_some(out).flatten())
+        visit.finish(found)
     }
 
     /// Creates a generated record.
@@ -226,12 +302,11 @@ pub trait RuntimeHostContextExt: RuntimeHostContext {
         R: GeneratedRecordAccess,
         F: for<'b> FnOnce(&mut R::NewBuilder<'b>),
     {
-        let mut init = Some(init);
+        let mut visit = HostVisit::Waiting(init);
         let key = self.create_typed_raw(R::KIND, &mut |buf| {
-            let apply = init.take().expect("init callback invoked more than once");
-            let mut builder = R::wrap_new(buf);
-            apply(&mut builder);
+            visit.invoke(|apply| apply(&mut R::wrap_new(buf)));
         })?;
+        visit.finish(true)?;
         Ok(key)
     }
 
@@ -246,14 +321,11 @@ pub trait RuntimeHostContextExt: RuntimeHostContext {
         P: AsRef<[u8]>,
         F: for<'b> FnOnce(&mut R::UpdateBuilder<'b>) -> T,
     {
-        let mut f = Some(f);
-        let mut out = None;
+        let mut visit = HostVisit::Waiting(f);
         let found = self.update_typed_by_unique_key_raw(R::KIND, uk.as_ref(), &mut |buf| {
-            let apply = f.take().expect("update callback invoked more than once");
-            let mut builder = R::wrap_update(buf);
-            out = Some(apply(&mut builder));
+            visit.invoke(|apply| apply(&mut R::wrap_update(buf)));
         })?;
-        Ok(found.then_some(out).flatten())
+        visit.finish(found)
     }
 
     /// Updates an existing record by unique key or creates a new one.
@@ -482,6 +554,31 @@ impl RuntimeCommandEnvelope for Command {
 
 /// Read-only raw transaction capability used by typed convenience APIs.
 pub trait TxReadContext {
+    /// Find the neighboring distinct key. The anchor need not exist.
+    fn index_neighbor_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        key: &[u8],
+        direction: IndexKeyDirection,
+    ) -> Result<IndexNeighbor, Self::Error>;
+    /// Looks up the least (encoded key, system id) in `start..=end`, including
+    /// pending writes. Undeclared indexes are errors. Reversed bounds on a declared index have no entries.
+    fn first_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error>;
+    /// Looks up the greatest (encoded key, system ID), including pending writes.
+    fn last_index_in_range_raw(
+        &self,
+        kind: RecordKind,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error>;
     /// Host error type.
     type Error;
 
@@ -507,6 +604,18 @@ pub trait TxReadContext {
         prefix: &[u8],
         cap: usize,
     ) -> Result<CanonicalIndexCount, Self::Error>;
+    /// Visits at most `cap` keys of a visible canonical-index prefix, ordered
+    /// by encoded index key and then system id. `Exact(n)` means every entry
+    /// was visited; `AtLeast(cap)` means more may exist. An error may follow
+    /// a partial visitor sequence and never certifies a complete result.
+    fn scan_index_prefix_capped_raw(
+        &self,
+        kind: RecordKind,
+        index_id: u8,
+        prefix: &[u8],
+        cap: usize,
+        visit: &mut dyn FnMut(RecordKey),
+    ) -> Result<CanonicalIndexCount, Self::Error>;
 }
 
 /// Unique-key lookup capability for raw transaction contexts.
@@ -515,6 +624,18 @@ pub trait TxUniqueKeyContext: TxReadContext {
     fn resolve_unique_key(&self, kind: RecordKind, uk: &[u8]) -> Result<Option<SysId>, Self::Error>;
     /// Resolves bytes for a specific unique-key id to a system id.
     fn resolve_unique_key_id(&self, kind: RecordKind, uk_id: u8, uk: &[u8]) -> Result<Option<SysId>, Self::Error>;
+
+    /// Visits the transaction-visible record for this unique key.
+    fn with_read_raw_by_unique_key_id<T>(
+        &self,
+        kind: RecordKind,
+        uk_id: u8,
+        uk: &[u8],
+        visit: impl FnOnce(&[u8]) -> T,
+    ) -> Result<Option<T>, Self::Error> {
+        let Some(sys_id) = self.resolve_unique_key_id(kind, uk_id, uk)? else { return Ok(None) };
+        self.with_read_raw(RecordKey { kind, sys_id }, visit)
+    }
 }
 
 /// Raw write capability for transaction contexts.
@@ -527,10 +648,12 @@ pub trait TxWriteContext: TxReadContext {
     fn update_raw<T>(&mut self, key: RecordKey, f: impl FnOnce(&mut [u8]) -> T) -> Result<Option<T>, Self::Error>;
     /// Deletes a record by key.
     fn delete_raw(&mut self, key: RecordKey) -> Result<bool, Self::Error>;
-    /// Emits an event payload.
-    fn emit_event_raw(&mut self, event_kind: EventKind, payload: Vec<u8>);
-    /// Emits host-side diagnostic text.
-    fn debug_log(&mut self, _message: String) {}
+    /// Emits an event payload or returns the host's refusal.
+    fn emit_event_raw(&mut self, event_kind: EventKind, payload: Vec<u8>) -> Result<(), Self::Error>;
+    /// The entry of [`sv_debug!`]; not called directly. Runs `line` only
+    /// while the host captures debug lines.
+    #[doc(hidden)]
+    fn __sv_debug(&mut self, _line: debug_line::DebugLineFormat<'_>) {}
 }
 
 /// Raw create capability that accepts a host-assigned system id.
@@ -547,6 +670,24 @@ pub trait TxSysIdCreateContext: TxWriteContext {
 
 /// Typed transaction convenience API over generated StateVec accessors.
 pub trait TypedTxContext {
+    /// Return the greatest key strictly below the anchor. For ties use the largest SysId.
+    fn prev_index_key<R: GeneratedRecordAccess>(&self, index: u8, key: &[u8]) -> Result<IndexNeighbor, Self::Error>;
+    /// Return the least key strictly above the anchor. For ties use the smallest SysId.
+    fn next_index_key<R: GeneratedRecordAccess>(&self, index: u8, key: &[u8]) -> Result<IndexNeighbor, Self::Error>;
+    /// Reads the first visible entry of an encoded inclusive index range.
+    fn first_index_in_range<R: GeneratedRecordAccess>(
+        &self,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error>;
+    /// Reads the last visible entry of an encoded inclusive index range.
+    fn last_index_in_range<R: GeneratedRecordAccess>(
+        &self,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error>;
     /// Host error type.
     type Error;
 
@@ -619,7 +760,8 @@ pub trait TypedTxContext {
     where
         R: GeneratedRecordAccess;
 
-    /// Creates a generated record.
+    /// Creates a generated record. A successful implementation must invoke
+    /// `init` exactly once so that an upsert can return its result.
     fn create_typed<R, F>(&mut self, init: F) -> Result<RecordKey, Self::Error>
     where
         R: GeneratedRecordAccess,
@@ -678,8 +820,8 @@ pub trait TypedTxContext {
         R: GeneratedRecordAccess,
         P: AsRef<[u8]>;
 
-    /// Emits a generated event payload.
-    fn emit_typed_event<E>(&mut self, payload: Vec<u8>)
+    /// Emits a generated event payload. Propagate a refusal to the transaction caller.
+    fn emit_typed_event<E>(&mut self, payload: Vec<u8>) -> Result<(), Self::Error>
     where
         E: GeneratedEventAccess;
 
@@ -710,11 +852,61 @@ pub trait TypedTxContext {
         self.count_index_prefix_capped_raw(R::KIND, index_id, prefix.as_ref(), cap)
     }
 
-    /// Emits host-side diagnostic text.
-    fn debug_log(&mut self, _message: String) {}
+    /// Visits at most `cap` keys of a canonical-index prefix; see
+    /// [`TxReadContext::scan_index_prefix_capped_raw`].
+    fn scan_index_prefix_capped_raw(
+        &self,
+        record_kind: RecordKind,
+        index_id: u8,
+        prefix: &[u8],
+        cap: usize,
+        visit: &mut dyn FnMut(RecordKey),
+    ) -> Result<CanonicalIndexCount, Self::Error>;
+
+    /// Visits at most `cap` system ids of a generated record index prefix.
+    fn scan_index_prefix_capped<R, P>(
+        &self,
+        index_id: u8,
+        prefix: P,
+        cap: usize,
+        visit: &mut dyn FnMut(SysId),
+    ) -> Result<CanonicalIndexCount, Self::Error>
+    where
+        R: GeneratedRecordAccess,
+        P: AsRef<[u8]>,
+    {
+        self.scan_index_prefix_capped_raw(R::KIND, index_id, prefix.as_ref(), cap, &mut |key| visit(key.sys_id))
+    }
+
+    /// The entry of [`sv_debug!`]; not called directly. Runs `line` only
+    /// while the host captures debug lines.
+    #[doc(hidden)]
+    fn __sv_debug(&mut self, _line: debug_line::DebugLineFormat<'_>) {}
 }
 
 impl<Ctx: TxUniqueKeyContext + TxSysIdCreateContext + ?Sized> TypedTxContext for Ctx {
+    fn prev_index_key<R: GeneratedRecordAccess>(&self, index: u8, key: &[u8]) -> Result<IndexNeighbor, Self::Error> {
+        TxReadContext::index_neighbor_raw(self, R::KIND, index, key, IndexKeyDirection::Previous)
+    }
+    fn next_index_key<R: GeneratedRecordAccess>(&self, index: u8, key: &[u8]) -> Result<IndexNeighbor, Self::Error> {
+        TxReadContext::index_neighbor_raw(self, R::KIND, index, key, IndexKeyDirection::Next)
+    }
+    fn first_index_in_range<R: GeneratedRecordAccess>(
+        &self,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error> {
+        TxReadContext::first_index_in_range_raw(self, R::KIND, index, start, end)
+    }
+    fn last_index_in_range<R: GeneratedRecordAccess>(
+        &self,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error> {
+        TxReadContext::last_index_in_range_raw(self, R::KIND, index, start, end)
+    }
     type Error = <Ctx as TxReadContext>::Error;
 
     fn ref_tx_time_ns(&self) -> Result<u64, ReferenceTimeUnavailable> {
@@ -748,10 +940,7 @@ impl<Ctx: TxUniqueKeyContext + TxSysIdCreateContext + ?Sized> TypedTxContext for
         P: AsRef<[u8]>,
         F: FnOnce(R::Access<'_>) -> T,
     {
-        let Some(sys_id) = TxUniqueKeyContext::resolve_unique_key_id(self, R::KIND, uk_id, uk.as_ref())? else {
-            return Ok(None);
-        };
-        TypedTxContext::with_read_typed::<R, T, F>(self, sys_id, f)
+        self.with_read_raw_by_unique_key_id(R::KIND, uk_id, uk.as_ref(), |data| f(R::wrap(data)))
     }
 
     fn resolve_typed_unique_key<R, P>(&self, uk: P) -> Result<Option<SysId>, Self::Error>
@@ -856,11 +1045,11 @@ impl<Ctx: TxUniqueKeyContext + TxSysIdCreateContext + ?Sized> TypedTxContext for
         TxWriteContext::delete_raw(self, RecordKey { kind: R::KIND, sys_id })
     }
 
-    fn emit_typed_event<E>(&mut self, payload: Vec<u8>)
+    fn emit_typed_event<E>(&mut self, payload: Vec<u8>) -> Result<(), Self::Error>
     where
         E: GeneratedEventAccess,
     {
-        TxWriteContext::emit_event_raw(self, E::KIND, payload);
+        TxWriteContext::emit_event_raw(self, E::KIND, payload)
     }
 
     fn for_each_record_key(&self, kind: RecordKind, f: &mut dyn FnMut(RecordKey)) -> Result<(), Self::Error> {
@@ -877,8 +1066,19 @@ impl<Ctx: TxUniqueKeyContext + TxSysIdCreateContext + ?Sized> TypedTxContext for
         TxReadContext::count_index_prefix_capped_raw(self, record_kind, index_id, prefix, cap)
     }
 
-    fn debug_log(&mut self, message: String) {
-        TxWriteContext::debug_log(self, message);
+    fn scan_index_prefix_capped_raw(
+        &self,
+        record_kind: RecordKind,
+        index_id: u8,
+        prefix: &[u8],
+        cap: usize,
+        visit: &mut dyn FnMut(RecordKey),
+    ) -> Result<CanonicalIndexCount, Self::Error> {
+        TxReadContext::scan_index_prefix_capped_raw(self, record_kind, index_id, prefix, cap, visit)
+    }
+
+    fn __sv_debug(&mut self, line: debug_line::DebugLineFormat<'_>) {
+        TxWriteContext::__sv_debug(self, line);
     }
 }
 
@@ -886,6 +1086,28 @@ impl<Ctx: TxUniqueKeyContext + TxSysIdCreateContext + ?Sized> TypedTxContext for
 /// `command_dispatch!`-generated code can operate on plugin-facing host
 /// adapters without requiring engine-internal raw transaction capabilities.
 impl TypedTxContext for dyn RuntimeHostContext + '_ {
+    fn first_index_in_range<R: GeneratedRecordAccess>(
+        &self,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error> {
+        RuntimeHostContext::first_index_in_range_raw(self, R::KIND, index, start, end)
+    }
+    fn last_index_in_range<R: GeneratedRecordAccess>(
+        &self,
+        index: u8,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<IndexRangeEdge, Self::Error> {
+        RuntimeHostContext::last_index_in_range_raw(self, R::KIND, index, start, end)
+    }
+    fn prev_index_key<R: GeneratedRecordAccess>(&self, index: u8, key: &[u8]) -> Result<IndexNeighbor, Self::Error> {
+        RuntimeHostContext::index_neighbor_raw(self, R::KIND, index, key, IndexKeyDirection::Previous)
+    }
+    fn next_index_key<R: GeneratedRecordAccess>(&self, index: u8, key: &[u8]) -> Result<IndexNeighbor, Self::Error> {
+        RuntimeHostContext::index_neighbor_raw(self, R::KIND, index, key, IndexKeyDirection::Next)
+    }
     type Error = RuntimeHostError;
 
     fn ref_tx_time_ns(&self) -> Result<u64, ReferenceTimeUnavailable> {
@@ -996,11 +1218,11 @@ impl TypedTxContext for dyn RuntimeHostContext + '_ {
         Err(RuntimeHostError::new("RuntimeHostContext does not support secondary UK lookup yet"))
     }
 
-    fn emit_typed_event<E>(&mut self, payload: Vec<u8>)
+    fn emit_typed_event<E>(&mut self, payload: Vec<u8>) -> Result<(), Self::Error>
     where
         E: GeneratedEventAccess,
     {
-        RuntimeHostContextExt::emit_typed_event::<E>(self, payload).expect("host emit_typed_event_raw failed");
+        RuntimeHostContextExt::emit_typed_event::<E>(self, payload)
     }
 
     fn for_each_record_key(&self, kind: RecordKind, f: &mut dyn FnMut(RecordKey)) -> Result<(), Self::Error> {
@@ -1017,9 +1239,49 @@ impl TypedTxContext for dyn RuntimeHostContext + '_ {
         RuntimeHostContext::count_index_prefix_capped_raw(self, record_kind, index_id, prefix, cap)
     }
 
-    fn debug_log(&mut self, message: String) {
-        let _ = RuntimeHostContext::debug_log(self, message);
+    fn scan_index_prefix_capped_raw(
+        &self,
+        _record_kind: RecordKind,
+        _index_id: u8,
+        _prefix: &[u8],
+        _cap: usize,
+        _visit: &mut dyn FnMut(RecordKey),
+    ) -> Result<CanonicalIndexCount, Self::Error> {
+        Err(RuntimeHostError::new("RuntimeHostContext does not support index prefix scans"))
     }
+
+    fn __sv_debug(&mut self, line: debug_line::DebugLineFormat<'_>) {
+        RuntimeHostContext::__sv_debug(self, line);
+    }
+}
+
+/// Writes one debug line from a transaction, for the node's Core debug log:
+///
+/// ```ignore
+/// sv_debug!(tx, "limit {} below amount {}", limit, amount);
+/// ```
+///
+/// `tx` is the handler's transaction context, any [`TypedTxContext`]. The
+/// line is formatted only while the node captures debug lines; otherwise no
+/// argument is evaluated and no `Display` runs. The macro returns `()`, and a
+/// Core cannot tell whether a line was kept.
+///
+/// - Format only values already read: an argument that reads through `tx`
+///   does not compile, nor does one that mutates a local.
+/// - Arguments and the formatters they reach must have no side effects.
+/// - A panic or an error while formatting loses only that line; the panic
+///   hook still reports it. A line is cut at 2 KiB.
+/// - The host writes a transaction's lines only when its result is
+///   installed, with its sequence, reference time, command kind and outcome.
+///
+#[macro_export]
+macro_rules! sv_debug {
+    ($tx:expr, $($format:tt)+) => {
+        $crate::TypedTxContext::__sv_debug(
+            $tx,
+            &|__sv_debug_line: &mut dyn ::core::fmt::Write| ::core::write!(__sv_debug_line, $($format)+),
+        )
+    };
 }
 
 /// Domain/runtime rejection category for determined command outcomes.

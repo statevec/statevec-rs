@@ -1,0 +1,5 @@
+error[E0596]: cannot borrow value as mutable, as it is a captured variable in a `Fn` closure
+ --> tests/sv_debug/fail/advances_an_iterator.rs:5:27
+  |
+5 |     sv_debug!(tx, "{:?}", it.next());
+  |                           ^^ cannot borrow as mutable

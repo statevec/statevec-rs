@@ -7,7 +7,7 @@ The [minimal example](../../crates/statevec-api/examples/core_minimal.rs) builds
 without any private StateVec crate:
 
 ```sh
-cargo build -p statevec-api --example core_minimal
+tools/sv-core-check/sv-core-build -p statevec-api --example core_minimal
 ```
 
 For your own library, set `crate-type = ["cdylib"]` under `[lib]` and implement
@@ -29,7 +29,8 @@ import the macros from it.
 
 Export the unit module with `statevec_api::export_core_plugin!(MyModule)`.
 The host looks up `statevec_api::plugin::ffi::CORE_ENTRY_SYMBOL` and reads the
-binary ABI major from the table header. The RC1 authoring API targets Rust 1.91.
+binary ABI major from the table header. The RC2 SDK declares Rust 1.91 as
+its minimum. The SDK checkout pins Rust 1.92 for its workspace builds.
 Use the shared [glossary](../glossary.md) for the public terms.
 Invoke this macro in the final `cdylib` crate, even if the implementation lives
 in another library crate. The macro checks the panic strategy of the crate where
@@ -106,29 +107,163 @@ also under a newer host.
 
 ## Build and pack a Core package
 
-The Linux `statevec-package` crate provides package authoring. Rust applications
-that depend on this package import it as `statevec_package`. Build your
-`cdylib`, then run:
+Generate the declaration from the schema registry used by the configured Core.
+The public `statevec-frame` crate accepts the revision and the business
+invariants flag. Serialize the returned value with `serde_json`.
 
-```sh
-cargo build --release -p my-core
-cargo run --locked -p statevec-package --bin sv-package -- pack declaration.json configuration.bin core.svtar x86_64-unknown-linux-gnu target/release/libmy_core.so
+```rust
+let declaration = statevec_frame::core_declaration(registry.identity(), revision, has_tx_invariants)?;
+serde_json::to_writer(std::io::stdout().lock(), &declaration)?;
 ```
 
-From this SDK checkout, `cargo install --locked --path crates/statevec-package`
-installs the same `sv-package pack` command. The SDK executable contains
-`pack` only. The server distribution supplies the extended tool with
-`inspect`, `verify`, `compare`, `provision`, `bind` and `list`; its `pack` command
-forwards to this implementation. Choose the appropriate distribution for an
-installation prefix; they intentionally use the same executable name and pack
-arguments, not two archive encoders.
+Install `bin/sv-package` from the matching `statevec-<version>-<target>.tar.gz`
+GNU/Linux x86_64 or aarch64 bundle and add its `bin` directory to `PATH`.
+Offline CI can verify the bundle digest once and cache it. Applications that
+previously depended on the package authoring crate can generate the declaration
+above and invoke this executable.
+
+From the SDK checkout, install the build tools once. The source checker uses
+Python 3.11+, rustup, and a pinned Dylint compiler. The resulting plugin uses
+the Rust toolchain selected for your application.
+
+```sh
+(cd tools/sv-core-check && unset RUSTUP_TOOLCHAIN && rustup toolchain install --profile minimal &&
+  cargo install --locked cargo-dylint@6.3.2 dylint-link@6.3.2)
+```
+
+In your plugin project, set `SDK` to the matching SDK checkout and build for
+the deployment target. For a cross-build, install its Rust standard library
+for both toolchains and configure the application's target linker.
+
+```sh
+target=x86_64-unknown-linux-gnu
+"$SDK/tools/sv-core-check/sv-core-build" -p my-core --locked --release --target "$target" &&
+  sv-package pack declaration.json configuration.bin core.svtar "$target" "target/$target/release/libmy_core.so"
+```
+
+Move the package to the target architecture and run `sv-package verify core.svtar`
+with the matching bundle. Verification loads the library and checks the configured
+execution revision and schema against the declaration.
+`verify` runs trusted native plugin code. On success, `retired: true`
+means the verification instance was shut down successfully. The package
+remains eligible for provisioning. Run `sv-package --help` for the command
+syntax. RC2 does not provide subcommand help. `pack --help` exits 2 for
+invalid arguments, while `verify --help` treats `--help` as a filename and
+can exit 3 when it cannot open it.
+
+`sv-core-build` checks the selected cdylib with its deployment features,
+profile and target. It invokes Cargo to build the plugin only after the check
+succeeds. It accepts `--manifest-path`, `--example`, `--features`,
+`--no-default-features`, `--all-features`, `--profile`, `--target-dir` and
+`--offline`. Give `--locked` to require an existing, current application lockfile.
+The deployment target defaults to Cargo's configured target or the compiler host.
+The checker uses `nightly-2026-05-28` (Rust 1.98 nightly). The Core and its
+dependencies must compile with that nightly and the application's compiler.
+A language feature or standard-library API introduced later can stop the
+check before the rules run.
+
+For a cross-build, configure Cargo's linker for the target. These commands
+install the ARM64 Linux standard library for both toolchains when run from
+the application directory.
+
+```sh
+rustup target add aarch64-unknown-linux-gnu
+rustup target add --toolchain nightly-2026-05-28 aarch64-unknown-linux-gnu
+```
+
+For an offline build, run these commands on the build host with the same
+Cargo home, Dylint driver cache and target directory. The first command needs
+network access on a fresh machine. It fetches the locked application and rule
+dependencies, then builds and loads the pinned checker and its compiler driver.
+Allow it to fetch the pinned rust-clippy Git revision used by `clippy_utils`
+in `tools/sv-core-check/Cargo.lock`, as well as registry crates. Keep Cargo's
+Git cache when transferring the prepared build inputs. Set `CARGO_BUILD_JOBS`
+to limit Cargo parallelism. `sv-core-build` has no `-j` option.
+
+```sh
+"$SDK/tools/sv-core-check/sv-core-build" -p my-core --locked --target "$target" --prepare-offline
+"$SDK/tools/sv-core-check/sv-core-build" -p my-core --locked --target "$target" --release --offline
+```
+
+The checker caches each distinct set of local source paths under
+`<target-dir>/sv-core-check`. To reclaim this space after builds finish, run
+`cargo clean --target-dir <target-dir>/sv-core-check`. Plugin artifacts are in
+the deployment target's separate profile directory.
+
+The compiler checks Rust in the Core and its local path libraries, including
+libraries outside its Cargo workspace. It reports the source location of
+recognized clock, OS randomness, environment, filesystem, network and
+thread-creation APIs.
+Read transaction time through `tx.ref_tx_time_ns()`. OS-seeded RNG constructors,
+`OsRng` and both `RandomState::new()` and `RandomState::default()` are
+covered. A generator seeded from a replicated command value is supported.
+Replicas can enable log capture independently. Inside `sv_debug!`, the
+checker rejects recognized cell and atomic mutations and assignments through
+standard mutex or read-write lock guards. Review effects hidden in helper
+calls, including methods called on the protected value.
+
+The checker follows standard hash-map and hash-set iterators through adapters
+such as `copied`, `enumerate` and `filter`. It warns on loops, consumers such
+as `find` or `for_each`, and operations that expose order through a collection,
+including `collect`, `Vec::from_iter`, `extend`, `unzip` and `partition`.
+Collecting into a boxed slice, comparing iterators, peeking at the next
+item, and summing floating-point values can all expose traversal order.
+With `max_by_key` the traversal order breaks ties. Collecting a `Result`
+exposes the first error
+even when the successful values would form a sorted set. Key lookup, counting
+all entries and collecting unique keys into a `BTreeSet` are supported.
+Custom iterators, type-erased iterators and helpers returning `impl Iterator`
+can hide the hash collection from the checker.
+
+When collecting hash entries into a `BTreeMap` or `HashMap`, two entries
+can produce the same destination key. For example, mapping each fare to
+one seat can select a different seat when fares coincide. Pick a winner
+by a replicated value such as the smallest seat ID. If the destination
+keys are already unique, document that fact in a local expectation on the
+collecting binding, using the syntax below.
+
+If you collect into a vector and immediately sort it, the warning points to
+the collection. Check that producing the values has no order-dependent side
+effects and that the sort resolves ties between distinct outputs. For example,
+when seats can have the same fare, sort by `(fare, seat_id)`.
+
+To acknowledge that one collection, register Dylint's configuration name in
+the crate's `Cargo.toml`. If the crate inherits workspace lints, add the entry
+to `[workspace.lints.rust]`. Preserve any other `check-cfg` entries and the
+lint level already in use.
+
+```toml
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("sv_core_check"))'] }
+```
+
+Place the expectation on the binding that collects the values.
+
+```rust
+#[cfg_attr(
+    dylint_lib = "sv_core_check",
+    expect(sv_core_unordered_iteration, reason = "unique seat IDs are sorted before their first use")
+)]
+let mut seat_ids: Vec<_> = seats.keys().copied().collect();
+seat_ids.sort_unstable();
+```
+
+The SDK checker enables the attribute. Other bindings keep their warnings,
+and changing `seats` to a `BTreeMap` makes Rust report the stale expectation
+during the check. The application's normal compiler skips the attribute.
+
+The command lists local target sources and external Cargo dependencies. SDK
+implementation crates, registry/git dependency bodies, build scripts, proc-macro
+implementations and native/indirect calls require separate review. The checker
+and the final compiler use the same target, Cargo features and profile. Compiler
+version probes in a build script or proc macro can still select different code.
 
 The declaration is JSON with no extra fields:
 
 ```json
 {
-  "format": "statevec.package-declaration",
-  "version": 1,
+  "format_type": "statevec.package-declaration",
+  "format_version": 1,
   "schema_identity": {
     "version": "0100",
     "types": "00000000000000000000000000000000",
@@ -141,12 +276,17 @@ The declaration is JSON with no extra fields:
 }
 ```
 
-Keep `format` and `version` as shown. Supply your actual `SchemaRegistry::identity()`
+Keep `format_type` and `format_version` as shown. Supply your actual `SchemaRegistry::identity()`
 (`Version::to_bytes()` and the four fingerprints, lowercase hex), configured
 semantic revision and runtime rule-dispatch setting. The declaration does not
 contain a supplied V or byte digests: the shared `CoreVersion::derive` and
 packer compute them. Configuration is copied as exact bytes, not normalized
 JSON. Its execution-relevant meaning must already be bound by the revision.
+
+Packages packed by an RC1 build are retired: their manifest uses the earlier
+`format` key and is refused as `RenamedEnvelope`. Pack them again with the
+same declaration, configuration and artifacts. This gives the same V and a new
+package digest.
 
 An optional second `TARGET ARTIFACT` adds `aarch64-unknown-linux-gnu`; in a
 dual-target archive x86_64 must come first. Either target may be the only one.
@@ -163,6 +303,90 @@ It prints one bounded JSON object to stdout without configuration or artifact
 contents.
 
 ## Initialization and migration
+
+### Bank configuration and an InPlace upgrade
+
+The `core_bank` example reads the exact bytes in `configuration.bin` as a
+UTF-8 JSON object. For the initial package, use
+`{"max_balance":1000000,"min_amount":1,"retain_migration":false}`. Both
+limits are unsigned 64-bit integers. Use `1 <= min_amount <= max_balance`.
+Unknown fields are refused. The declaration for these bytes uses the
+revision `core-bank-v1;max=1000000;min=1` and `has_tx_invariants: true`.
+From the SDK root, generate it with the exact revision and pass the JSON
+file directly as the configuration argument to `sv-package pack`.
+Use the path to the `core_bank` library built for `TARGET` above as
+`BANK_LIBRARY` and a new output path for the package.
+
+```sh
+printf '%s\n' '{"max_balance":1000000,"min_amount":1,"retain_migration":false}' > configuration.bin
+cargo run --locked -p statevec --example core_bank_declaration -- \
+  'core-bank-v1;max=1000000;min=1' > declaration.json &&
+sv-package pack declaration.json configuration.bin bank-v1.svtar "$TARGET" "$BANK_LIBRARY"
+```
+
+A configuration-only target is supported for this Bank schema. Reuse the
+same library and pack a new package with
+`{"max_balance":2000000,"min_amount":1,"retain_migration":true}` and revision
+`core-bank-v1;max=2000000;min=1;migration=retain-v1`. Verify, provision and
+bind the target on every prepared member. The revision changes the semantic
+Core version even though the schema and library are unchanged.
+
+For this upgrade the Bank callback requires both the target's
+`retain_migration: true` and the exact lifecycle input `retain-bank-v1`,
+with no trailing newline. The callback checks retained Account rows against
+the target's balance limit. Use `INPUT_HEX=72657461696e2d62616e6b2d7631`
+with the installed procedure below. These bytes are specific to the Bank
+callback.
+
+### Run an installed InPlace upgrade
+
+Use the same-bundle Admin, the current leader's address `LEADER`, and a
+`MEMBERS` endpoint file for the settled voters and learners. Take the source
+version from their active Core observations. Keep the original genesis and
+deployment identities. Use the new package's verified version and archive
+digest, in bare hex, as `TARGET_V` and `TARGET_PACKAGE_DIGEST`.
+
+1. Read `query-membership`, `query-active-core` and the leader's
+   `query-operator-frontier`. Resolve any previous saved lifecycle intent.
+   Request a checkpoint on each member with the cluster identity and
+   receiving peer ID. Wait for `query-selected-checkpoint` on every member
+   to cover the previous committed lifecycle attempt before submitting a
+   different intent.
+2. Verify, provision and bind the target package for each member's native
+   target. Confirm the learner's Projector has a compatible decoder.
+   Prepare the exact package on every voter and learner. Use the receiving
+   member's address and ID for these local commands:
+
+   ```sh
+   sv-admin --admin-addr "$MEMBER_ADMIN" prepare-core \
+     --cluster-identity "$CLUSTER_HEX" --expected-peer "$MEMBER_ID" \
+     --core-version "$TARGET_V" --package-digest "$TARGET_PACKAGE_DIGEST" --target "$TARGET"
+   ```
+
+3. Use [collect and combine](administration.md#saved-intents-and-collections)
+   with the fresh observations and exact package. Require settled matching
+   membership, checkpoint coverage and the target prepared on every
+   member. Refresh the endpoint file if membership changed. Submit one
+   saved intent using a new absolute path and the application's exact
+   lifecycle input bytes:
+
+   ```sh
+   sv-admin --admin-addr "$LEADER" create-lifecycle-intent --intent "$INTENT" \
+     --source-version "$SOURCE_V" --target-version "$TARGET_V" --upgrade-mode in-place \
+     --input-hex "$INPUT_HEX"
+   sv-admin --admin-addr "$LEADER" submit-lifecycle --intent "$INTENT" \
+     --prepared-members "$MEMBERS" --package-digest "$TARGET_PACKAGE_DIGEST"
+   ```
+
+4. After a lost reply, reconnect to the current leader and run
+   `reconcile-lifecycle --intent "$INTENT"`. Reuse the same intent across
+   retries. An exit 0 by itself does not prove activation. Check
+   `outcome: succeeded`, verify the target with `query-active-core` and
+   package availability with `check-required-core --target "$TARGET"` on
+   the members. Check the Projector binding and durable progress. Cover the
+   committed attempt with a checkpoint before submitting the next upgrade.
+
+### Callback behavior
 
 The SDK exports `initialize_core` and `migrate` in its Core table. The host
 checks the declared ABI major before configuration.
@@ -280,7 +504,7 @@ transaction time. Keep wall-clock readings, random generators, external
 I/O and mutable process-global data out of transaction decisions. Change
 the declared execution revision when a change affects business behavior.
 
-Run RC1 design-partner trials in **CrossCheck** (`cross_check`). A
+Run RC2 design-partner trials in **CrossCheck** (`cross_check`). A
 follower that cannot reproduce the leader's declared result withholds its
 ACK and stops. A consistent quorum can continue. In **CmdOnly**
 (`cmd_only`), replicas execute the committed commands independently.
@@ -288,12 +512,58 @@ Divergent transaction results and direct reads can go unnoticed. The
 operator can compare the actual chain hashes at the same applied position.
 [Compare CmdOnly replicas](administration.md#compare-cmdonly-replicas)
 
+## Debug lines
+
+A transaction can log a line for diagnosis with `sv_debug!`, from the
+prelude:
+
+```rust
+sv_debug!(tx, "limit {} below amount {}", limit, amount);
+```
+
+`tx` is the handler's transaction context. The macro returns `()`, and a
+Core cannot ask whether logging is on. An operator turns a member's log on
+with `sv-admin core-debug-log enable` or `core_debug_log.enabled`; see
+[Core debug log](administration.md#core-debug-log).
+
+- **Formatted only while the node captures.** A member formats a line only
+  while its Core debug log is on, and only in a command transaction.
+  Otherwise the arguments are not evaluated and no `Display` impl runs.
+  Due-record, initialization and migration calls never log.
+- **No side effects.** Members with the log on and off must reach the same
+  result, so log only values the handler has already read. An argument that
+  reads through `tx` fails to compile, and so does one that mutates a local,
+  such as `it.next()` or `n += 1`. The compiler cannot see a change through
+  interior mutability: the argument expressions and the `Display` and
+  `Debug` impls they reach must have none, or the replicas diverge.
+- **A failure loses only its line.** A line holds at most 2 KiB; a longer
+  one keeps its prefix, cut at a character boundary. An argument that
+  panics, such as `bids[0]` on an empty book, or a formatter that panics or
+  returns an error, loses its line and leaves the transaction unchanged.
+  The panic still runs the process's panic hook, which by default writes a
+  backtrace to stderr, the node's journal under systemd. A panicking
+  formatter is a Core defect, and that trace is its evidence.
+- **Bounds.** A transaction keeps at most 16 lines and 32 KiB, and a node
+  holds at most 16 MiB of lines not yet written. Lines past these bounds
+  are counted, not kept, and the transaction continues.
+- **Which lines a node writes.** Those of the run whose effects it
+  installed, once per committed transaction, with the transaction's
+  sequence, time, command kind, schema version and result codes. A rejected
+  transaction's lines are written. A batch discarded as a whole, for
+  example because a later member fails, writes none of its members' lines.
+  Startup replay writes nothing.
+- **In tests.** `TestHost` keeps every line in `debug_logs()`, those of a
+  rejected or failed transaction included, while its changes roll back. It
+  shows more than a node writes, so a line there does not promise one in
+  production. A test context of your own sees no `sv_debug!` line; use
+  `TestHost` to assert on lines.
+
 ## When the Core fails
 
 A deterministic Core failure repeats when the same input runs with the
 same Core. Its effect depends on the execution mode.
 
-- **CrossCheck** (`"cluster_mode": "cross_check"`). The leader runs each batch before it
+- **CrossCheck** (`"execution_mode": "cross_check"`). The leader runs each batch before it
   proposes it. A failure there commits nothing: the client receives
   `InternalFailure` and keeps the batch. When the leader isolates the
   failed instance and replaces it, the cluster keeps serving; when
@@ -318,7 +588,7 @@ same Core. Its effect depends on the execution mode.
 - **Memory.** This release does not limit how much memory one transaction
   uses. The host holds the records a transaction writes and the events it
   emits until its batch completes. Size every node for the largest batch
-  any of its leaders can accept. In RC1, `whole_batch_max_commands`
+  any of its leaders can accept. In RC2, `leader_batch_max_commands`
   defaults to 1,024 and can be set lower on individual nodes. A follower
   still applies batches accepted by a leader with a higher limit.
   When an allocation fails, the member process aborts at once,
@@ -333,8 +603,8 @@ same Core. Its effect depends on the execution mode.
 
   Bound every loop in the Core by its input, and keep each transaction's
   writes and events proportional to its command. The operator must
-  monitor and alert on each node's resident memory (RSS), as "Resident
-  memory" in the host repository's `docs/cluster-next/alerts.md` requires.
+  monitor each node's resident memory (RSS) and enable the resident-memory
+  alert from the [bundle monitoring files](administration.md#render-alert-rules).
   The alert warns of growth and helps attribute an abort; it cannot stop
   one runaway transaction.
 - **Retirement.** A Core that fails while it is destroyed, at shutdown or

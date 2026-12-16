@@ -34,13 +34,20 @@ impl CoreExportTable {
         configure: unsafe extern "C" fn(SvBytes, *mut *mut c_void) -> SvStatus,
     ) -> Self {
         let rules = <<M::Configured as ConfiguredCore>::Runtime as CoreRuntime>::TX_INVARIANTS.is_some();
+        // One value decides both the bit and the entry, so a set bit always
+        // has a function.
+        let due = <<M::Configured as ConfiguredCore>::Runtime as CoreRuntime>::DUE.is_some();
+        let tx_caps = CORE_TX_CAPABILITIES;
         Self(SvCore {
             h: SvHeader {
                 abi_major: CORE_ABI_MAJOR,
                 kind: CORE_KIND,
                 table_bytes: size_of::<SvCore>() as u64,
                 provided_caps: CORE_CAPABILITIES,
-                required_caps: CORE_BASE_CAPABILITIES | if rules { CORE_CANDIDATE_CAPABILITY } else { 0 },
+                required_caps: tx_caps
+                    | CORE_RC2_FORM_CAPABILITY
+                    | if rules { CORE_CANDIDATE_CAPABILITY } else { 0 }
+                    | if due { CORE_SCHEDULE_CAPABILITY } else { 0 },
             },
             build_target: SvBytes { ptr: TARGET.as_ptr(), len: TARGET.len() as u64 },
             configure: Some(configure),
@@ -53,6 +60,7 @@ impl CoreExportTable {
             validate_tx_invariants: Some(rules_call::<<M::Configured as ConfiguredCore>::Runtime>),
             destroy_instance: Some(destroy::<Instance<<M::Configured as ConfiguredCore>::Runtime>>),
             destroy_configured: Some(destroy::<Configured<M::Configured>>),
+            run_due: if due { Some(due_call::<<M::Configured as ConfiguredCore>::Runtime>) } else { None },
         })
     }
     /// # Safety
@@ -315,6 +323,48 @@ unsafe extern "C" fn run<R: CoreRuntime>(
     })
 }
 
+unsafe extern "C" fn due_call<R: CoreRuntime>(
+    instance: *const c_void,
+    tx: *const SvTx,
+    raw: *const SvDueRecord,
+) -> SvStatus {
+    caught(|| {
+        // The table carries this entry only when the hook exists.
+        let Some(hook) = R::DUE else {
+            return (&CoreAbiError::InvalidHandle).into();
+        };
+        if let Err(source) = pointer(instance.cast::<Instance<R>>()).and_then(|()| pointer(raw)) {
+            return (&source).into();
+        }
+        // SAFETY: the host lends one initialized row and its bytes for this call.
+        let raw = unsafe { &*raw };
+        let key = match key(raw.key) {
+            Ok(value) => value,
+            Err(source) => return (&source).into(),
+        };
+        // SAFETY: the row bytes belong to this call's host loan and reach the
+        // author only as a call-scoped borrow.
+        let data = match unsafe { bytes(raw.data) } {
+            Ok(value) => value,
+            Err(source) => return (&source).into(),
+        };
+        let due = DueRecordRef::new(key, raw.due_at_ms, data);
+        // SAFETY: the host lends its complete `SvTx` table for this synchronous call; its
+        // callbacks catch unwinds, keep no loan and never run in parallel.
+        let mut tx = match unsafe { PluginTx::from_raw(tx) } {
+            Ok(value) => value,
+            Err(source) => return (&source).into(),
+        };
+        let status = caught(|| {
+            // SAFETY: `instance` is a live `Instance<R>` from this table's `create`; the host calls
+            // it on one thread only and destroys it after every call has returned.
+            let result = hook(&unsafe { &*instance.cast::<Instance<R>>() }.runtime, &mut tx, &due);
+            tx.finish(result)
+        });
+        tx.failure.finish_status(status)
+    })
+}
+
 unsafe extern "C" fn rules_call<R: CoreRuntime>(instance: *const c_void, candidate: *const SvCandidate) -> SvStatus {
     caught(|| {
         let Some(hook) = R::TX_INVARIANTS else {
@@ -455,6 +505,5 @@ macro_rules! export_core_plugin {
     };
 }
 
-#[cfg(test)]
-#[path = "../ut_plugin_v3_export.rs"]
-mod tests;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/core/export_tests.rs"));

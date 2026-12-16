@@ -223,6 +223,5 @@ unsafe extern "C" fn change_visit(context: *mut c_void, value: *const SvCandidat
     status
 }
 
-#[cfg(test)]
-#[path = "../ut_plugin_v3_candidate.rs"]
-mod tests;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/core/candidate_tests.rs"));

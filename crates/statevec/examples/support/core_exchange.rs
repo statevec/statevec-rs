@@ -54,7 +54,7 @@ impl<const RULES: bool> Runtime<RULES> {
             statevec::api::CanonicalIndexCount::AtLeast(n) => (n, 1),
         };
         tx.emit_typed_event::<Audited>(Audited::builder().set_visited(visited).set_reserved(reserved)
-            .set_count(count as u64).set_at_least(at_least).build().unwrap());
+            .set_count(count as u64).set_at_least(at_least).build().unwrap())?;
         Ok(())
     }
     fn position(tx: &PluginTx<'_>, trader: u64) -> Result<(u64, u64), CoreTxError> {
@@ -71,7 +71,7 @@ impl<const RULES: bool> Runtime<RULES> {
         let (available, reserved) = Self::position(tx, trader)?;
         tx.emit_typed_event::<Changed>(Changed::builder().set_trader(trader).set_available(available)
             .set_reserved(reserved).set_order_id(order).set_remaining(remaining)
-            .set_time_ns(tx.ref_tx_time_ns()?).set_position(tx.tx_seq()?).build().unwrap());
+            .set_time_ns(tx.ref_tx_time_ns()?).set_position(tx.tx_seq()?).build().unwrap())?;
         Ok(())
     }
     fn rules(&self, view: &dyn CandidateRead) -> Result<(), CoreTxError> {

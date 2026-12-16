@@ -153,6 +153,7 @@ pub fn validate_reserved_bytes_zero(definition: &RecordDefinition, data: &[u8]) 
         canonical_indexes: _,
         fields: _,
         reserved_fields,
+        schedule: _,
     } = *definition;
     validate_record_padding_zero(definition, data)?;
     for field in reserved_fields {
@@ -207,6 +208,7 @@ mod tests {
         canonical_indexes: &[],
         fields: &[],
         reserved_fields: &[RESERVED],
+        schedule: None,
     };
 
     #[test]

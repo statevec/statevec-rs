@@ -17,10 +17,14 @@ quote.workspace = true
 syn.workspace = true
 
 [dev-dependencies]
-statevec.workspace = true
+# Path only: `cargo publish` drops it, since `statevec` itself depends on this crate.
+statevec = { path = "../statevec" }
 statevec_api.workspace = true
 test-case = "3.3.1"
 trybuild.workspace = true
 
 [lib]
 proc-macro = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(statevec_internal_tests)'] }

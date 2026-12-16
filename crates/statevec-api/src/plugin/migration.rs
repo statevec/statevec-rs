@@ -224,6 +224,5 @@ impl TargetRecords<'_> {
     }
 }
 
-#[cfg(test)]
-#[path = "../ut_core_migration.rs"]
-mod tests;
+#[cfg(all(test, statevec_internal_tests))]
+include!(concat!(env!("STATEVEC_PRIVATE_SDK_TESTS"), "/core/migration_tests.rs"));

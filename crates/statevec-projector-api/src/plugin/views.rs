@@ -21,7 +21,7 @@ impl super::RaftEntryDelivery<'_> {
     pub fn view(&self) -> RaftEntryView<'_> { RaftEntryView { host: self.host, cookie: self.cookie, info: self.info, _loan: std::marker::PhantomData } }
     pub fn token(&self) -> super::RaftEntryToken {
         let mode = match self.host.initialization {
-            crate::StartInstruction::DeliverEntries => crate::HistoryMode::Continuous,
+            crate::StartInstruction::DeliverEntries | crate::StartInstruction::ContinuousState { .. } => crate::HistoryMode::Continuous,
             crate::StartInstruction::Rebuild { .. } => crate::HistoryMode::LatestState,
         };
         super::RaftEntryToken { raw: self.info.cut, position: self.info.position, projector_id: self.host.projector_id, mode }

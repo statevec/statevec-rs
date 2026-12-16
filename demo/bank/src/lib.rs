@@ -134,7 +134,7 @@ impl BankRuntime {
         new_credit: u64,
         new_debit: u64,
         entry_type: u8,
-    ) {
+    ) -> Result<(), Tx::Error> {
         tx.emit_typed_event::<BalanceChanged>(
             BalanceChanged::builder()
                 .set_account_id(account_id)
@@ -142,7 +142,7 @@ impl BankRuntime {
                 .set_new_debit(new_debit)
                 .set_entry_type(entry_type)
                 .build().expect("fixed-width payload"),
-        );
+        )
     }
 
     fn handle_deposit<Tx: TypedTxContext<Error: Into<BankError>> + ?Sized>(
@@ -161,8 +161,8 @@ impl BankRuntime {
 
         let (uc, ud) = Self::adjust_account(account_id, tx, amount, 0, true)?;
         let (pc, pd) = Self::adjust_account(PLATFORM_ACCOUNT_ID, tx, 0, amount, false)?;
-        Self::emit_balance_changed(tx, account_id, uc, ud, ENTRY_TYPE_DEPOSIT);
-        Self::emit_balance_changed(tx, PLATFORM_ACCOUNT_ID, pc, pd, ENTRY_TYPE_DEPOSIT);
+        Self::emit_balance_changed(tx, account_id, uc, ud, ENTRY_TYPE_DEPOSIT).map_err(Into::into)?;
+        Self::emit_balance_changed(tx, PLATFORM_ACCOUNT_ID, pc, pd, ENTRY_TYPE_DEPOSIT).map_err(Into::into)?;
         Ok(())
     }
 
@@ -180,10 +180,18 @@ impl BankRuntime {
             return Err(BankError::InvalidAmount);
         }
 
-        let (uc, ud) = Self::adjust_account(account_id, tx, 0, amount, true)?;
+        let (uc, ud) = match Self::adjust_account(account_id, tx, 0, amount, true) {
+            Err(BankError::InsufficientFunds) => {
+                // The handler logs only what it holds: the update closure
+                // decided the rejection while `tx` was borrowed.
+                statevec::sv_debug!(tx, "withdraw {amount} from account {account_id} exceeds its balance");
+                return Err(BankError::InsufficientFunds);
+            }
+            adjusted => adjusted?,
+        };
         let (pc, pd) = Self::adjust_account(PLATFORM_ACCOUNT_ID, tx, amount, 0, false)?;
-        Self::emit_balance_changed(tx, account_id, uc, ud, ENTRY_TYPE_WITHDRAW);
-        Self::emit_balance_changed(tx, PLATFORM_ACCOUNT_ID, pc, pd, ENTRY_TYPE_WITHDRAW);
+        Self::emit_balance_changed(tx, account_id, uc, ud, ENTRY_TYPE_WITHDRAW).map_err(Into::into)?;
+        Self::emit_balance_changed(tx, PLATFORM_ACCOUNT_ID, pc, pd, ENTRY_TYPE_WITHDRAW).map_err(Into::into)?;
         Ok(())
     }
 
@@ -207,8 +215,8 @@ impl BankRuntime {
 
         let (fc, fd) = Self::adjust_account(from, tx, 0, amount, true)?;
         let (tc, td) = Self::adjust_account(to, tx, amount, 0, true)?;
-        Self::emit_balance_changed(tx, from, fc, fd, ENTRY_TYPE_TRANSFER);
-        Self::emit_balance_changed(tx, to, tc, td, ENTRY_TYPE_TRANSFER);
+        Self::emit_balance_changed(tx, from, fc, fd, ENTRY_TYPE_TRANSFER).map_err(Into::into)?;
+        Self::emit_balance_changed(tx, to, tc, td, ENTRY_TYPE_TRANSFER).map_err(Into::into)?;
         Ok(())
     }
 }
@@ -329,5 +337,7 @@ mod tests {
         assert_eq!(err.to_string(), "insufficient balance");
         assert_eq!(host.count::<Account>(), 0);
         assert_eq!(host.count_events_of::<BalanceChanged>(), 0);
+        // The rejection rolled the transaction back; its line stays.
+        assert_eq!(host.debug_logs(), ["withdraw 100 from account 1 exceeds its balance"]);
     }
 }

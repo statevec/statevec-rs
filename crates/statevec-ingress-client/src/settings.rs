@@ -1,6 +1,6 @@
 use super::{
     BATCH_CLIENT_LIFETIME_DEFAULT_MS, BATCH_CLIENT_OPERATION_DEFAULT_MS, BATCH_CLIENT_RETRY_DEFAULT_MS,
-    BatchRetryConfig, Digest32, InputRef, ReadSession,
+    BatchRetryConfig, Digest32, ReadSession, StreamCursor,
 };
 use std::net::SocketAddr;
 use std::num::NonZeroU128;
@@ -36,7 +36,7 @@ impl DeploymentIdentity {
 pub struct BatchClientSettings {
     pub(super) identity: DeploymentIdentity,
     pub(super) session_incarnation: NonZeroU128,
-    pub(super) stream: InputRef,
+    pub(super) cursor: StreamCursor,
     pub(super) endpoints: Vec<(u64, SocketAddr)>,
     pub(super) maximum_commands: u32,
     pub(super) maximum_frame_bytes: u32,
@@ -49,12 +49,13 @@ pub struct BatchClientSettings {
 
 impl BatchClientSettings {
     /// Uses the shipping retry cadence, operation deadline and batch lifetime.
+    /// The writer continues from `cursor`, opened or restored from its journal.
     /// The four limits are the command count per batch, frame size in bytes,
     /// outcome size in bytes, and number of unavailable replies per peer, in that order.
     pub fn new(
         identity: DeploymentIdentity,
         session_incarnation: NonZeroU128,
-        stream: InputRef,
+        cursor: StreamCursor,
         endpoints: Vec<(u64, SocketAddr)>,
         maximum_commands: u32,
         maximum_frame_bytes: u32,
@@ -64,7 +65,7 @@ impl BatchClientSettings {
         Self {
             identity,
             session_incarnation,
-            stream,
+            cursor,
             endpoints,
             maximum_commands,
             maximum_frame_bytes,

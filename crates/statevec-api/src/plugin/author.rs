@@ -2,7 +2,7 @@
 use super::tx::PluginTx;
 use super::{ConfigureError, CoreCreateError, CoreExecutionError, CoreTxError, CoreVersion, MigrationTx};
 use crate::{ReferenceTimeUnavailable, RuntimeCommandRef};
-use statevec_model::{CommandSchemaError, RecordKey, SchemaRegistry};
+use statevec_model::{CommandSchemaError, RecordKey, RecordKind, SchemaRegistry};
 
 #[non_exhaustive]
 pub struct CoreConfig<'a> {
@@ -45,6 +45,41 @@ pub trait ConfiguredCore: Send + Sync + 'static {
 
 pub type TxInvariantHook<R> = fn(&R, &dyn CandidateRead) -> Result<(), CoreTxError>;
 
+/// A schedule row already deleted in this transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueRecordRef<'a> {
+    key: RecordKey,
+    due_at_ms: u64,
+    data: &'a [u8],
+}
+
+impl<'a> DueRecordRef<'a> {
+    pub(super) fn new(key: RecordKey, due_at_ms: u64, data: &'a [u8]) -> Self {
+        Self { key, due_at_ms, data }
+    }
+    /// The schedule table's record kind.
+    pub fn kind(&self) -> RecordKind {
+        self.key.kind
+    }
+    pub fn key(&self) -> RecordKey {
+        self.key
+    }
+    /// The deadline the row was registered with, in UNIX ms. The actual
+    /// trigger time is `tx.ref_tx_time_ns()`.
+    pub fn due_at_ms(&self) -> u64 {
+        self.due_at_ms
+    }
+    /// The row's bytes from before the delete; read them with the record's
+    /// generated accessors.
+    pub fn data(&self) -> &'a [u8] {
+        self.data
+    }
+}
+
+/// Same determinism constraints as `run_tx`. Contract: do not refuse; to drop
+/// the task, return Ok.
+pub type DueHook<R> = fn(&R, &mut PluginTx<'_>, &DueRecordRef<'_>) -> Result<(), CoreTxError>;
+
 /// One engine-thread instance. The SDK catches unwinds at every C boundary;
 /// catching an unwind does not authorize reuse of this instance.
 pub trait CoreRuntime: Sized + 'static {
@@ -71,6 +106,13 @@ pub trait CoreRuntime: Sized + 'static {
         Ok(())
     }
     fn run_tx(&self, tx: &mut PluginTx<'_>, command: &RuntimeCommandRef<'_>) -> Result<(), CoreTxError>;
+    /// The schedule callback. Must be Some when the schema has a binding.
+    /// When the engine fires a due row, it deletes the row and calls this
+    /// hook in the same transaction, with the row's bytes from before the
+    /// delete. The exporter derives `CORE_SCHEDULE_CAPABILITY` and the
+    /// table's `run_due` entry from this one value, and the host refuses at
+    /// load a package whose schema bindings disagree with it.
+    const DUE: Option<DueHook<Self>> = None;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

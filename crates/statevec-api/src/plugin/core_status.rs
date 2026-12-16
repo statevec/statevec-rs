@@ -6,7 +6,16 @@ use super::{
 impl SvStatus {
     /// Decode the entire status, then check its meaning against the operation
     /// actually invoked. This does not determine instance reusability.
+    #[inline]
     pub fn decode_for(self, operation: CoreOperation) -> Result<Option<CoreError>, CoreStatusDecodeError> {
+        if self.is_success() {
+            return Ok(None);
+        }
+        self.decode_failure_for(operation)
+    }
+
+    #[cold]
+    fn decode_failure_for(self, operation: CoreOperation) -> Result<Option<CoreError>, CoreStatusDecodeError> {
         let failure = self.decode_fields()?;
         if let Some(CoreError::Transaction(CoreTxError::Execution(
             CoreExecutionError::AbiContract(CoreAbiError::Status(nested)),
@@ -73,7 +82,7 @@ impl SvStatus {
 
     fn decode_abi(self) -> Result<CoreAbiError, CoreStatusDecodeError> {
         let used = match self.cause {
-            1 | 10..=14 => 0,
+            1 | 10..=14 | 16 => 0,
             2 | 7..=9 | 100 | 101 | 103 | 106 | 107 | 110 => 1,
             3..=6 | 15 | 102 | 104 | 105 | 109 => 2,
             108 => 3,
@@ -96,6 +105,7 @@ impl SvStatus {
             13 => CoreAbiError::BorrowConflict,
             14 => CoreAbiError::ReentrantCall,
             15 => CoreAbiError::CallbackCount { expected: self.detail[0], actual: self.detail[1] },
+            16 => CoreAbiError::RetiredReleaseForm,
             100 => CoreAbiError::Status(CoreStatusDecodeError::UnknownTag { tag: self.u32(0)? }),
             101 => CoreAbiError::Status(CoreStatusDecodeError::NonzeroSuccessCause { cause: self.u32(0)? }),
             102 => {
@@ -224,6 +234,7 @@ impl From<&CoreAbiError> for SvStatus {
             CoreAbiError::BorrowConflict => (13, [0; 3]),
             CoreAbiError::ReentrantCall => (14, [0; 3]),
             CoreAbiError::CallbackCount { expected, actual } => (15, [expected, actual, 0]),
+            CoreAbiError::RetiredReleaseForm => (16, [0; 3]),
             CoreAbiError::Status(source) => match source {
                 CoreStatusDecodeError::UnknownTag { tag } => (100, [tag.into(), 0, 0]),
                 CoreStatusDecodeError::NonzeroSuccessCause { cause } => (101, [cause.into(), 0, 0]),

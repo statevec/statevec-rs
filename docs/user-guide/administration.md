@@ -3,40 +3,42 @@
 Use the `sv-admin` binary from the matching official host distribution.
 Applications invoke it as a subprocess; they do not need a private Rust
 dependency, an admin protocol encoder, or an SDK-side admin server. The bundle
-manifest pins the host and SDK revisions together for deployment. For initial
-setup, use the admin and node binaries from that bundle.
+manifest pins the host and SDK revisions together for deployment. Use
+`sv-admin` and `sv-node` from the same verified bundle for every operation.
+Mixing RC1 and RC2 in either direction is unsupported. A membership query
+can succeed while observation reads or operator-stream reconciliation fail.
 
-The release bundle includes an installation guide at
-`docs/cluster-next/deployment.md`. It explains how to install the systemd
+The [Linux installation guide](linux-installation.md) accompanies the tagged SDK. It explains how to install the systemd
 services, configure networking and monitoring, and initialize a cluster.
 Choose the Linux bundle for your node's architecture. The [user guide](README.md)
 lists the supported distributions.
 
-Detailed operating semantics, including the upgrade procedure, are in the host
-repository's `docs/cluster-next/package.md` and `docs/cluster-next/upgrade.md`;
-WAL cleanup policy is in `docs/cluster-next/wal-cleanup.md`, the
-member-by-member restart procedure in `docs/cluster-next/restart.md`, and
-the shipped alert rules and their procedures in `docs/cluster-next/alerts.md`.
-This page is the stable invocation and JSON contract.
+Use [Core packaging and upgrade](core-plugins.md#build-and-pack-a-core-package),
+[WAL cleanup](#wal-retention-and-cleanup), [rolling restart checks](#restart-checks)
+and [alert configuration](#render-alert-rules) for the installed bundle.
 
 ## Invocation and authority
 
 Every command except `combine`, `render-alert-rules`, `support`,
 `cleanup-wal --members-file`, `check-restart` and `transfer-leader` takes
-`--admin-port PORT` and optional `--admin-ip IP` (default `127.0.0.1`). The
-node enables its dedicated TCP admin endpoint with `admin_listen_port`; its
-separate `admin_listen_ip` also defaults to `127.0.0.1`. Omitting both config
-fields disables admin. Ports must be in `1..=65535`. Use literal IPv4 addresses
-for the installed deployment profile. Client destinations require a specific
-address.
+`--admin-addr ADDR`, one literal socket address such as `127.0.0.1:7401` or
+`[::1]:7401`. The address states its IP; there is no default. The
+node serves its dedicated TCP admin endpoint at `admin_listen_addr`, one
+literal socket address such as `127.0.0.1:7401`. Every member requires it,
+since adding a member reads the self description there; omission and null are
+refused. Ports must be in `1..=65535`, and the address cannot
+be link-local or carry an IPv6 scope ID; `--admin-addr` checks the same
+rules. Use literal IPv4 addresses for the installed deployment profile.
+Client destinations require a specific address.
 Operations chooses the internal listen IP for cross-host use. No TLS,
 authentication, authorization or Unix compatibility mode is provided.
 Metrics/status HTTP, business ingress and peer transport retain separate
 ports. `--help` alone returns a versioned JSON usage object; `--version`
 alone prints the release version as one plain-text line.
 
-An explicit endpoint always needs a port; `--admin-ip` alone is invalid.
-For `support`, omitting both options selects the local Node configuration.
+An address without a port, or a port without an IP, is invalid. The earlier
+`--admin-ip` and `--admin-port` options are refused as unknown arguments.
+For `support`, omitting `--admin-addr` selects the local Node configuration.
 
 The five membership mutations, `prepare-core` and `request-checkpoint` also
 require `--cluster-identity CLUSTER_HEX --expected-peer RECEIVING_PEER`.
@@ -72,29 +74,59 @@ competing listener.
 
 | Group | Commands |
 | --- | --- |
-| Membership | `query-membership`, `add-learner --peer-id DECIMAL_U64`, `promote-learner --peer-id DECIMAL_U64`, `remove-peer --peer-id DECIMAL_U64`, `enter-joint [--add-learners ID[,ID...]] [--remove-peers ID[,ID...]]`, `leave-joint` |
-| Spare inventory | `remaining-spares --genesis-record ABSOLUTE_PATH [--inventory ABSOLUTE_PATH]` on the current leader. The exported genesis and operator-maintained inventory must name the same history. Success lists unused IDs by eligibility and recorded retirements. Missing or incomplete inventory returns exit 4 and `remaining: null`. See the deployment guide in the host repository for the inventory schema. |
-| Operator stream | `query-operator-frontier`, `operator-stream --request-hex SVIN_FRAME_HEX` |
+| Membership | `query-self-description`, `query-membership`, `add-member --peer-id ID --expected-join-request-id HEX --target-admin ADDR [--intent ABSOLUTE_PATH] [--recover-receipt JSON]`, `promote-learner --peer-id ID`, `remove-peer --peer-id ID`, `enter-joint [--add-learners ID[,ID...]] [--remove-peers ID[,ID...]]`, `leave-joint` |
+| Spare inventory | `remaining-spares --genesis-record ABSOLUTE_PATH [--inventory ABSOLUTE_PATH]` on the current leader. Use the exported genesis and a deployment inventory for that history. The report includes free member slots, the applied admission mark, eligible unused IDs by their planned role, and retired IDs in the inventory. Missing inventory or a missing role for an eligible candidate returns exit 4 and `remaining: null`. Run it outside a joint change: until the joint change ends it returns exit 4 with reason `membership_changing`. An inventory over the 16 KiB read limit returns reason `inventory_too_large` with that `limit_bytes`. See the deployment guide in the host repository for the inventory schema and which retired rows may be archived. |
+| Routes | `reload-peer-routes` (no other options) reads this node's `peer_routes` document again and applies the complete table without a restart. It returns the version and the added, changed and removed IDs; a changed or removed route closes that peer's sessions. A lower `routes_version`, or the same version with different content, returns exit 4 and changes nothing. See [Reload peer routes](#reload-peer-routes). |
+| Core debug log | `core-debug-log enable\|disable\|status` turns this node's Core debug log on or off, or reads it. Local to the answering node, never replicated, and gone at a restart. See [Core debug log](#core-debug-log). |
+| Operator stream | `query-operator-frontier`, `operator-stream --request-hex SVIN_FRAME_HEX`. A business-stream Submit or Reconcile returns exit 4 with `refusal: "unauthorized"`. |
+| Streams | `query-streams` reads the leader's fixed stream count and every applied slot in ID order. |
 | Checkpoint | `request-checkpoint`, `query-selected-checkpoint` |
 | WAL retention | `query-wal-retention`, `cleanup-wal [--manual] [--max-segments 1..=64] [--peer-wait all\|voters] [--min-voter-space BYTES\|PERCENT%] [--learner-cleanup eligible\|min-learner-space\|manual] [--min-learner-space BYTES\|PERCENT%]`, `cleanup-wal --members-file ABSOLUTE_PATH --cluster-identity HEX [--max-segments 1..=64] [--peer-wait all\|voters] [--learner-cleanup eligible\|min-learner-space\|manual] [--min-learner-space BYTES\|PERCENT%]` (no single-member endpoint options); see [WAL retention and cleanup](#wal-retention-and-cleanup) |
-| Restart | `check-restart --cluster-identity CLUSTER_HEX --members-file ABSOLUTE_PATH --stop DECIMAL_U64 [--leader \| --handover-report ABSOLUTE_PATH] [--major-roll] [--wait-ms 0..=86400000]`, `check-restart --cluster-identity CLUSTER_HEX --members-file ABSOLUTE_PATH --returned DECIMAL_U64 --stop-report ABSOLUTE_PATH [--major-roll] [--wait-ms 251..=86400000]` (no single-member endpoint options); see [Restart checks](#restart-checks) |
-| Leader transfer | `transfer-leader --cluster-identity CLUSTER_HEX --members-file ABSOLUTE_PATH --source DECIMAL_U64 --target DECIMAL_U64 [--max-raft-index-gap N] [--wait-ms 0..=86400000] [--expected-target-build-sha256 HEX] [--for-source-stop]` (no single-member endpoint options; the wait defaults to 10000 ms); the host repository's `docs/cluster-next/restart.md` gives the procedure |
+| Fresh Projector | `check-projector-join --cluster-identity HEX --members-file ABSOLUTE_PATH --peer-id ID --expected-join-request-id HEX` with `--admin-addr` set to the current leader. See [Check a fresh Projector before admission](#check-a-fresh-projector-before-admission). |
+| Restart | `check-restart --cluster-identity CLUSTER_HEX --members-file ABSOLUTE_PATH --stop DECIMAL_U64 [--leader \| --handover-report ABSOLUTE_PATH] [--major-roll] [--wait-ms 0..=86400000]`, `check-restart --cluster-identity CLUSTER_HEX --members-file ABSOLUTE_PATH --returned DECIMAL_U64 --stop-report ABSOLUTE_PATH [--expected-projector-sha256 HEX] [--major-roll] [--wait-ms 251..=86400000]` (no single-member endpoint options); see [Restart checks](#restart-checks) |
+| Leader transfer | `transfer-leader --cluster-identity CLUSTER_HEX --members-file ABSOLUTE_PATH --source DECIMAL_U64 --target DECIMAL_U64 [--max-raft-index-gap N] [--wait-ms 0..=86400000] [--expected-target-build-sha256 HEX] [--for-source-stop]` (no single-member endpoint options, default wait 10000 ms). See [Restart checks](#restart-checks). |
 | Records | `query-records (--sys-id KIND:SYS_ID \| --unique-key KIND:UK_ID:KEY_HEX)...`, 1 to 16 keys, answered in order |
-| Observations | `query-observations --group node\|wal\|checkpoint\|projector\|core-residency\|replication\|submission\|execution\|memory\|services\|transport\|peer-routes\|diagnostics [--offset N]`; only `replication`, `memory`, `services` and `peer-routes` are paged |
+| Scheduler | `query-scheduler`; see [Scheduler status](#scheduler-status) |
+| Observations | `query-observations --group node\|wal\|checkpoint\|projector\|core-residency\|replication\|submission\|execution\|scheduler\|memory\|services\|transport\|peer-routes\|diagnostics [--offset N]`; only `replication`, `memory`, `services` and `peer-routes` are paged |
 | Local packages | `query-core-residency [--cursor INSTANCE:GENERATION:START] [--limit 1..=8]`, `prepare-core --core-version HEX --package-digest HEX --target TRIPLE`, `query-provisioned-core [--after V_HEX:PACKAGE_HEX] [--limit 1..=8]`, `check-core-presence --core-version HEX --target TRIPLE`, `verify-core-package --core-version HEX --target TRIPLE` |
 | Lifecycle views | `query-active-core`, `query-core-activations [--after TX_SEQ] [--frontier FRONTIER] [--limit 1..=24]`, `query-required-core [--after V_HEX] [--frontier FRONTIER] [--limit 1..=24]`, `check-required-core --target TRIPLE [--stored-bytes]`, `query-pending-lifecycle` |
 | Saved intent | `create-lifecycle-intent --intent ABSOLUTE_PATH (--initialize-core \| --source-version HEX --target-version HEX [--upgrade-mode in-place\|revert-previous]) [--input-hex HEX]`, `submit-lifecycle --intent ABSOLUTE_PATH --prepared-members ABSOLUTE_PATH --package-digest HEX [--preflight-ms 1..=600000] [--wait-ms 1..=600000]` (both budgets default to 30000), `reconcile-lifecycle --intent ABSOLUTE_PATH [--wait-ms 1..=600000]` |
 | Alert rules | `render-alert-rules --inputs ABSOLUTE_PATH --output ABSOLUTE_NEW_PATH` (offline, no endpoint options); see [Render alert rules](#render-alert-rules) |
-| Support | `support --config ABSOLUTE_PATH --log-file ABSOLUTE_PATH --output ABSOLUTE_NEW_DIRECTORY [--admin-ip IP] [--admin-port PORT] [--latest-start START_ID] [--cluster-identity HEX] [--release-manifest ABSOLUTE_PATH] [--include-raw-logs]`; see [Support collection](#support-collection) |
+| Support | `support --config ABSOLUTE_PATH --log-file ABSOLUTE_PATH --output ABSOLUTE_NEW_DIRECTORY [--admin-addr ADDR] [--latest-start START_ID] [--cluster-identity HEX] [--release-manifest ABSOLUTE_PATH] [--include-raw-logs]`; see [Support collection](#support-collection) |
 | Collection | `collect --collection ID --cluster-identity HEX --genesis-identity HEX --peer-id DECIMAL_U64`, `combine --collection ID --cluster-identity HEX --genesis-identity HEX --members PEER[,PEER...] [--core-version HEX --package-digest HEX] --file PATH...` (offline, no endpoint options) |
 
+Run `query-streams` against the current leader. At the returned applied
+index, a slot with next sequence 1 and a null applied index has no applied
+batch. The output lists slots in numeric order without role labels. Genesis
+reserves slot 0 for the operator and slot `stream_count - 1` for the scheduler.
+Only the slots from 1 to `stream_count - 2` are available to business writers.
+The default count is 64, so 63 is the scheduler slot. Use the deployment
+inventory to assign each business slot to one writer. A writer queries its
+own stream through ingress and carries its applied floor.
+
 `TRIPLE` is `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`.
-Membership changes return `proposal_accepted`, never applied success. Observe
-all four role sets with `query-membership`; follow the host repository's
-`docs/cluster-next/membership.md` for identity checks, unknown outcomes and
-replacement. Joint input needs at least one nonempty list. The tool preserves
-both lists for exact reply matching; installed genesis and the node check IDs
-and eligibility. Standalone AddLearner cannot demote a voter. Voter-set changes
+For `add-member`, take the expected join request ID from the candidate's
+local fresh output or `sv-node inspect --root NODE_CONFIG`. The command
+saves the verified root and history before proposing. Exit 0
+`member_admitted` confirms the named root in the leader's applied records.
+Exit 5 retains the pending intent. Retry with the same intent and the
+current leader, including when the candidate is offline. Exit 4
+`candidate_history_or_role_mismatch` directs you to check the provisioned
+candidate's history and role.
+
+For `proposal_receipt_write`, preserve the complete JSON report. Repair the
+intent directory and pass that report as one `--recover-receipt JSON` argument
+to the same `add-member` command. The CLI binds the report to the original
+intent and saves the proposal term, index and entry digest before checking
+the leader. The index is a lower bound when observing the applied record.
+
+Promotion, removal and joint changes return `proposal_accepted`. Observe
+all four role sets with `query-membership`. Check the trusted deployment
+identity and the applied roles before submitting a further change when
+the outcome is unknown. Joint input needs at least one nonempty list. The tool preserves
+both lists for exact reply matching; the leader checks the IDs and each
+member's recorded role against its applied membership and admission mark.
+Voter demotion uses an explicit joint change. Voter-set changes
 can return `membership_quorum_unavailable` (exit 4) when the candidate lacks a
 recently active majority. This sampled guard is not a reservation or fencing.
 There is no retry, apply wait, force option or automatic leader following.
@@ -125,9 +157,10 @@ The tool never automatically follows a leader hint or retries a request,
 rewrites topology, loads a package as a side effect,
 or resequences an intent. Membership changes require explicit commands and
 node-side admission; the tool does not autonomously promote/remove peers or
-own membership policy. Learner IDs/endpoints must already be allowed by the
-node's installed topology. The command table above describes the currently
-exposed operations.
+own membership policy. `add-member` admits only an unused peer ID above the
+admission mark while a member slot is free, and every member must already
+hold the new member's route from the deployment's
+[routes document](linux-installation.md#configure-the-members).
 
 `proposal_accepted` means the owner proposed the change. It does **not** mean
 the change committed/applied. A later `query-membership` observes the current
@@ -206,10 +239,10 @@ must check both the exit status and complete JSON.
 | --- | --- | --- |
 | 0 | `applied_membership` | `applied_index`, `applied_term`, nullable `engine_tx_seq`/`tx_chain_hash`, `voters`, `voters_outgoing`, `learners`, `learners_next`, `auto_leave`, `role`, `observed_term`, nullable `leader_hint` |
 | 0 | `proposal_accepted` | `term`, `index`, `entry_digest` |
-| 0 | `applied_operator_frontier` | identities, `client_id`, `stream_id`, `next_sequence`, applied index/term, `observed_term`, `role`, nullable `last_applied` batch binding. Leader only; reserves nothing. |
+| 0 | `applied_operator_frontier` | identities, `stream_id`, `next_sequence`, applied index/term, `observed_term`, `role`, nullable `last_applied` batch binding, the fixed `stream_count`, and `streams`: each business stream's `stream_id` and `next_sequence` at the same applied index. Leader only; reserves nothing. |
 | 0/4/5 | `operator_observation` | One exact SDK reply, staged as separate `admission`/`commit`/`apply`/`execution` fields plus `disposition` and `reply_hex` |
 | 0 | `checkpoint_requested` | The node accepted the request. The reply identifies the checkpoint selected at that moment. Use `query-selected-checkpoint` to check when the new checkpoint is ready. |
-| 4 | `checkpoint_request_busy` / `checkpoint_request_refused` | `reason.kind`: busy is `snapshot_installing`, `capture_in_progress` or `request_pending`; refused is `owner_fatal`, `owner_draining`, `recovery_pending`, `projector_rebuilding`, `checkpoints_disabled` (no `checkpoint_interval_raft_indices` configured) or `selected_covers_applied`; nullable `checkpoint` selection |
+| 4 | `checkpoint_request_busy` / `checkpoint_request_refused` | `reason.kind`: busy is `snapshot_installing`, `capture_in_progress` or `request_pending`; refused is `owner_fatal`, `owner_draining`, `recovery_pending`, `projector_rebuilding`, `checkpoints_disabled` (no `checkpoint_every_entries` configured) or `selected_covers_applied`; nullable `checkpoint` selection |
 | 0 | `selected_checkpoint` | identities, role, applied frontier, root generation, nullable `selected` base (`raft_index`/`raft_term`, `core_version`, `engine_tx_seq`, `engine_applied_evidence`, `operator_next_sequence`, `operator_last_applied`), `capture_requested`, `progress` |
 | 0 | `wal_retention` | `status`: one node's inspection; see [WAL retention and cleanup](#wal-retention-and-cleanup) |
 | 0/2/3/4 | `restart_check` | every member's stop or return conditions; see [Restart checks](#restart-checks) |
@@ -229,21 +262,27 @@ must check both the exit status and complete JSON.
 | 4 | `core_lifecycle_stale` | the continuation's frontier changed; `observed_frontier`; restart the traversal |
 | 4 | `core_lifecycle_busy` / `core_lifecycle_refused` | typed `reason`; busy is another held view or a snapshot install |
 | 0/4/5 | `required_core_checked` | `check_level`, the checked `cluster_identity`/`genesis_identity`/`execution_lineage`, `frontier`, `complete` (true only when every required V passed at an unchanged frontier), counts, up to 16 failing `rows` |
+| 0 | `scheduler` | `head` (`null`, `{"state": "empty"}` or `{"state": "row", "due_at_ms", "kind", "sys_id"}`), nullable `lag_ms`, `next_sequence`, nullable `stalled` and `refused`; see [Scheduler status](#scheduler-status) |
 | 0 | `records` | `observation` (`current_term`, `applied_index`, `applied_term`, `committed_index`, nullable `leader_hint`, `role`), `applied_tx_seq`, `tx_chain_hash`, and one `records` entry per key in order: `null`, or `kind`, `sys_id`, `revision`, `data_hex` |
-| 0 | `observations` | `page`: `format` `statevec.observations`, `version` 1, `process` scope, `collected_from_ms`/`collected_until_ms`, `rows` tagged by `group`, nullable `next_offset`. Unreadable values are `{"unavailable": CAUSE}`. The host repository's `docs/cluster-next/observations.md` is the field catalog, including the node's optional HTTP `/metrics` endpoint (`metrics_listen_address`) that samples the same groups. |
+| 0 | `observations` | `page`: `format_type` `statevec.observations`, `format_version` 1, `process` scope, `collected_from_ms`/`collected_until_ms`, `rows` tagged by `group`, nullable `next_offset`. Unreadable values are `{"unavailable": CAUSE}`. The node's optional HTTP `/metrics` endpoint (`metrics_listen_addr`) samples the same groups. |
 | 4 | `observations_unavailable` | `request`, `cause`: `invalid_request`, `size_limit` or `panicked` |
-| 4 | `observations_unsupported` | `schema`: the page `version` this `sv-admin` does not read; none of its fields is rendered. A page of another `format` is `outcome_unknown` (exit 5) with cause `unsupported_observation_format`. |
+| 4 | `observations_unsupported` | `schema`: the page `format_version` this `sv-admin` does not read; none of its fields is rendered. A page of another `format_type` is `outcome_unknown` (exit 5) with cause `unsupported_observation_format`. |
 | 4 | `records_busy` / `records_refused` | `request`, typed `refusal.reason`, nullable `observation`; see [Record lookup](#record-lookup) |
 | 0 | `pending_lifecycle` | leader-only operator-stream batches in the log beyond applied, each `proposed` or `committed_awaiting_apply`; empty means none in the log. A Submit the owner still holds before admission is not listed yet. |
 | 0/4 | `lifecycle_intent` | `publication` (`created` or `adopted`), `matches_request` (exit 4 when false), `intent` summary; nothing was sent |
 | 0/4/5 | `lifecycle_outcome` | `outcome`, `submitted`, `submission` and last `observation`, `known` (the furthest admission/commit/apply evidence this command saw, never lowered by a later read), `intent` summary. Only `outcome: "succeeded"` is a successful lifecycle operation. |
+| 0 | `streams` | `query-streams` returns the history and applied boundary, integer `stream_count`, and every slot in ID order. A row contains `stream_id`, `role` (operator or business), `next_sequence`, and nullable `last_applied_index`. A deployment allocates one business slot to each writer. |
 | 3 | `intent_unavailable` | the saved intent could not be read, checked or synced; nothing was sent |
 | 2/3/4 | `lifecycle_preflight` | `submitted: false`, `admission: "not_sent"`, `prior_outcome: "unobserved"`, stored intent/target/package and bounded member issues. Invalid input is 2, unavailable observations 3, observed disagreement or missing preparation 4. No Submit was sent by this invocation; read-only queries may have been sent. |
 | 0/4/5 | `collection` | echoed `target` beside the actual `observation` (`null` when the node did not answer; `contradictions` between its replies; `missing` required reads: membership, active view, residency, and a leader's operator frontier) and per-step categories |
 | 0/5 | `support` | `complete`, `directory`, `files`, `omitted`, `endpoint` (`answered`, `not_configured`, `no_reply`, or the stop with its `reason`) and `current_cause`; 0 only for a complete collection |
-| 0/4/5 | `leader_transfer` | `outcome`: `transferred` (0), `refused` (4) or `indeterminate` (5) with `cause`; a `--for-source-stop` result is the input of `check-restart --handover-report` |
+| 0/4/5 | `leader_transfer` | `outcome`: `transferred` (0), `refused` (4) or `indeterminate` (5) with `cause`; a `--for-source-stop` result is the input of `check-restart --handover-report`. When confirmation ends with `winner_or_process_changed` (the target) or `source_or_membership_changed` (the source), `changed_observation` names that member's `peer_id`, the first changed `kind` (`process`, `cluster_identity`, `later_term`, `membership` or `other_winner`), and its applied `term`, `leading` and nullable `leader_hint` |
 | 3 | No `category` field | `transfer-leader` reports `outcome: "invalid_input"` when the members file cannot be read or validated, or does not list the source or target. Check `cause` and correct the file before retrying. |
-| 0/4 | `remaining_spares` / `spares_unknown` | the leader's `peer_id`, `retired` and `remaining` (`count`, `voter_capable`, `learner_only`); unknown has `reason` and `remaining: null` |
+| 0 | `peer_routes_reloaded` | `routes_version` and the `added`, `changed` and `removed` peer IDs, each ascending; see [Reload peer routes](#reload-peer-routes) |
+| 4 | `peer_routes_reload_refused` | exact `request`, typed `reason` (`kind`: `document`, `older_version` with `loaded`/`offered`, `content_changed_at_version` with `routes_version`, `capacity`, `not_serving`) and a bounded `diagnostic`; nothing changed |
+| 0 | `core_debug_log` | the log after the request: `state` (`on` or `off`), `generation`, `directory` (`null` without one) and the decimal-string counts `written`, `dropped`, `truncated`, `budget_dropped`, `format_failed`, `failed` and `budget_bytes_in_use`; see [Core debug log](#core-debug-log) |
+| 4 | `core_debug_log_refused` | exact `request` and `reason`: `no_directory` or `open_failed`; nothing changed |
+| 0/4 | `remaining_spares` / `spares_unknown` | the leader's `peer_id`, `retired` and `remaining` (`count`, `voter`, `learner`, by member role); unknown has `reason` and `remaining: null` |
 | 0 | `alert_rules_rendered` | offline: `schema` and per `clusters` entry `cluster`, `members`, `annotations` and `missing_inputs` (`input`, and `member` for a per-member input) |
 | 0/4/5 | `collection_summary` | offline: `complete`, per-member state (`observed`, `partial` with `missing`, `unreachable`, `missing`), `foreign` files with `reason`, `membership_agrees` (every member applied the same voters, learners, joint sets and `auto_leave`, over exactly the reference peers), `frontiers_differ`, `prepared`, `checkpoint_covered`, same-version/different-package rows. Exit 0 needs a complete batch with no negative answer and a known previous attempt; a known disagreement is 4; incomplete or `null` coverage is 5. |
 | 4 | `owner_refusal` | `admission: "not_admitted"` for intents only, exact `request`, typed `reason` |
@@ -255,10 +294,11 @@ must check both the exit status and complete JSON.
 | 3 | `io_failure` | `admission: "not_sent"`, `stage`, typed `cause` |
 | 0 | `help` | `usage` |
 
-Submit's endpoint file is JSON `{"format":"statevec.members","version":1,"members":[{"peer_id":"1",
-"admin_ip":"127.0.0.1","admin_port":7401}]}`, kept on the operator host that
+Submit's endpoint file is JSON `{"format_type":"statevec.members","format_version":1,"members":[{"peer_id":"1",
+"admin_addr":"127.0.0.1:7401"}]}`, kept on the operator host that
 runs the tool; no node reads it. It must cover exactly the live applied
-membership, including learners and joint roles; the leader entry uses the
+membership, including learners and joint roles; each `admin_addr` is a literal
+`IPv4:port` or `[IPv6]:port` without a scope ID, and the leader entry uses the
 same parsed address as the CLI's IP/port pair. Limits are 64 KiB, 32 unique
 peers/endpoints and 32 resident rows per member. Each member must have the
 exact target/package resident with admission open; spare load capacity is not required. Initialize
@@ -287,7 +327,7 @@ replacement bytes. `lifecycle_outcome.outcome` is one of:
 | `succeeded` | 0 | Applied, and every member's system and business codes are zero. |
 | `rejected` | 4 | A committed callback rejection, with the member codes. |
 | `conflict` | 4 | Another intent holds this sequence. |
-| `not_admitted` | 4 | No record at this read and the sequence is still next. This does not prove that an earlier Submit of the file will not run: the owner may still hold one, sent by this command, an earlier one or a caller before its restart. Submit the same file again, never a different intent. After an unknown Submit, `submit-lifecycle` keeps reading instead. |
+| `not_admitted` | 4 | No record at this read and the sequence is still next. The answering node has applied at least the frontier the intent was created from. This does not prove that an earlier Submit of the file will not run: the owner may still hold one, sent by this command, an earlier one or a caller before its restart. Submit the same file again, never a different intent. After an unknown Submit, `submit-lifecycle` keeps reading instead. |
 | `stream_gap` | 4 | The Submit is beyond the stream's next sequence. |
 | `refused` | 4 | The Submit was refused before proposal, for example `core_not_prepared`. A refused Reconcile read never settles; reading continues. |
 | `not_sent` | 3 / 4 | The Submit never reached the owner: 3 when this Submit was not transmitted (connect/setup, possibly after preflight reads), 4 when the node refused it first (full or closed queue, typed rejection such as `not_leader`). |
@@ -332,7 +372,8 @@ Owner `reason.kind` preserves the closed native categories: `ready_pending`,
 `leader_not_current`, `leader_not_applied` (string `committed`/`applied`),
 `not_serving`, `proposal_busy`, `pending_configuration`, `promotion_unavailable`,
 `membership_invalid_peer` or `membership_duplicate_peer` (string `peer`),
-`membership_shape_invalid`, `membership_quorum_unavailable`,
+`membership_shape_invalid`, `membership_capacity_exceeded` (integer
+`observed` candidate members and `limit`), `membership_quorum_unavailable`,
 `proposal_entry_too_large` (u32 integer
 `observed`/`limit`), `pending_scan_limited`, `pending_scan_unavailable`,
 `raw_node` and `membership_validation`. Owner diagnostics are bounded to 512
@@ -352,7 +393,7 @@ slow client cannot hold the admin connection indefinitely.
 
 ## Compare CmdOnly replicas
 
-Use CrossCheck for RC1 design-partner trials. In CmdOnly, each replica
+Use CrossCheck for RC2 design-partner trials. In CmdOnly, each replica
 executes committed commands and keeps its own result. A nondeterministic
 Core can make two voters answer the same direct read differently. An
 operator can compare the transaction-chain hashes manually.
@@ -363,8 +404,8 @@ addresses from the deployment inventory. For example:
 ```sh
 set -e
 for ip in "$VOTER_A_IP" "$VOTER_B_IP"; do
-  sv-admin --admin-ip "$ip" --admin-port 19123 query-selected-checkpoint > "$ip.identity.json"
-  sv-admin --admin-ip "$ip" --admin-port 19123 query-membership > "$ip.membership.json"
+  sv-admin --admin-addr "$ip:19123" query-selected-checkpoint > "$ip.identity.json"
+  sv-admin --admin-addr "$ip:19123" query-membership > "$ip.membership.json"
 done
 jq '{peer_id} + (.checkpoint | {cluster_identity, genesis_identity, execution_lineage})' \
   "$VOTER_A_IP.identity.json" "$VOTER_B_IP.identity.json"
@@ -403,7 +444,7 @@ the member builds and the exact Core packages for diagnosis.
 `query-records` reads current business records from the selected node,
 for operators and monitoring agents. When admin is enabled it needs no extra
 setting: the leader, followers and learners all answer it, whatever their
-`client_reads` setting. It is an operator interface, not a client read
+`serve_client_reads` setting. It is an operator interface, not a client read
 API; applications read through the SDK read client or a Projector.
 
 Each key is `--sys-id KIND:SYS_ID` (both decimal) or `--unique-key
@@ -413,8 +454,9 @@ applied entry: every record comes from one engine state, stated by
 `observation` and the `applied_tx_seq`/`tx_chain_hash` frontier, with one
 entry per key in request order. It is not linearizable and proves no commit:
 compare `applied_index` with `committed_index` to see how far the node lags.
-Record `data_hex` is the record's bytes; decode them with the application's
-schema.
+Decode `data_hex` using the application's record data layout. It excludes
+the engine's 24-byte record header. A Bank Account with `record_len = 128`
+returns 104 data bytes, represented by 208 hex digits.
 
 Encode `KEY_HEX` using the schema's key encoder. For example, the Bank Core
 stores accounts under kind 1, key 0. Account 18 is looked up with
@@ -426,18 +468,143 @@ A node holds one lookup at a time; another one at the same moment is
 3072 bytes; a larger one is refused `reply_too_large`. The other
 `refusal.reason` values are `recovery_pending` (initial replay has not
 finished), `snapshot_installing`, `projector_rebuilding` (a learner's
-latest-state rebuild is not acknowledged), `not_yet_visible` (no entry applied
+latest-state rebuild, or the state at its Projector's offset, is not
+acknowledged), `not_yet_visible` (no entry applied
 yet, with `applied_tx_seq`), `unknown_kind`, `unknown_unique_key`,
 `draining`, `fatal`, `request_too_large` and `unavailable`. A refusal is a known answer for this request only; run the
 command again for a later state. The tool never retries or caches a lookup.
+
+## Reload peer routes
+
+```sh
+sv-admin --admin-addr ADDR reload-peer-routes
+```
+
+The node rereads the `statevec.peer-routes` document its configuration names
+in `peer_routes`, checks it as a start does and hands the complete table to
+its transport. The deployment writes the document and installs the same
+version on every member host; the node never writes it. The command is local
+to the answering node: run it on every running member after installing a new
+version. It takes no `--cluster-identity` or `--expected-peer`, and changes
+neither membership nor roles.
+
+Exit 0 `peer_routes_reloaded` names the loaded `routes_version` and the
+`added`, `changed` and `removed` peer IDs as decimal strings. A changed or
+removed route closes that peer's Raft and snapshot sessions and ends work
+bound to the old route; the next dial uses the new address. Unchanged peers
+keep their sessions. Reloading the installed table again returns empty
+lists.
+
+Exit 4 `peer_routes_reload_refused` leaves the loaded table, its sessions and
+the transport capacity unchanged:
+
+| `reason.kind` | Meaning |
+| --- | --- |
+| `document` | The file could not be read or failed a check: a zero or repeated peer ID or port, a wildcard or repeated address, or an own entry that differs from this node's listeners. `diagnostic` describes it for a person; never parse it. |
+| `older_version` | `offered` is below the `loaded` version. |
+| `content_changed_at_version` | The file has the loaded `routes_version` with different content, and no reload at that version changes the loaded table. If `query-observations --group peer-routes` shows the intended endpoints, install the intended file. Otherwise write the intended routes as the next version on every member host and reload each running member. |
+| `capacity` | The table does not fit this node's transport capacity settings. |
+| `not_serving` | This process serves no peer transport that owns deployment routes. |
+
+`queue_closed` (exit 4) means the transport stopped before applying the
+table. Exit 5 `owner_reply_unknown` means the transport did not answer in
+time, or an earlier unanswered table still waits; that table may still
+apply. Read `query-observations --group peer-routes`, which reports the
+loaded `routes_version` and every installed endpoint, before reloading
+again. A node that starts reads the current file and accepts any valid
+version.
+
+## Core debug log
+
+```sh
+sv-admin --admin-addr ADDR core-debug-log enable|disable|status
+```
+
+A Core's `sv_debug!` lines reach this node's `sv_debug.log` only while its
+Core debug log is on. The switch belongs to the answering node: nothing is
+replicated, no other member changes, and a restart returns to the node's
+configured `core_debug_log.enabled`. Turning it on or off changes no
+result, record or chain. The command takes no `--cluster-identity` or
+`--expected-peer`.
+
+- `enable` turns capture on under the next generation and opens the file
+  at the first `enable`. While the log is on, it changes nothing.
+- `disable` stops new capture. Lines already captured are still written
+  once their transaction is installed, under the generation they were
+  captured in, and lines already queued drain.
+- `status` changes nothing.
+
+Exit 0 `core_debug_log` reports the log after the request. Exit 4
+`core_debug_log_refused` with `no_directory` means neither
+`core_debug_log.dir` nor `service_log.dir` is configured, so the log has
+nowhere to write; nothing changed. `open_failed` means `sv_debug.log`
+could not be opened, for example because the service user cannot write the
+directory; the service log names the cause, the log stays off, and an
+`enable` after the fix opens it. `queue_full` and `queue_closed` (exit
+4) also leave the switch unchanged. Exit 5 `owner_reply_unknown` means the
+log's worker did not answer in time, and the request may still apply: read
+`status` before trying again.
+
+Only the member that captures writes, and only the lines of transactions it
+installs: a leader's are captured in simulation (`path=simulation`), a
+CrossCheck follower's in validation (`path=validation`), and those of
+direct execution with `path=direct`. Read the capture directory and counts
+from the command reply. [Core plugins](core-plugins.md#debug-lines)
+describes the lines a Core logs.
+
+## Scheduler status
+
+`query-scheduler` reads the due-task scheduler's status from the selected
+node. Every role answers; nothing here changes the scheduler, and no admin
+command does. It reads the node's applied state, so it is not linearizable.
+
+- `head` is the earliest schedule row by deadline and key over every
+  schedule table: `null` while the node does not know it (a snapshot install
+  or a runtime replacement), `{"state": "empty"}` with no row, or the row's
+  `due_at_ms`, `kind` and `sys_id`.
+- `lag_ms` is the node's wall clock minus the head row's deadline, floored at
+  zero: `"0"` for an empty table or a row not yet due, `null` with an unknown
+  head. An attempt in flight leaves both at the last applied head.
+- `next_sequence` is the scheduler stream's next sequence at the node's
+  applied entry.
+- `stalled` is set only on the leader, while the row its last trigger
+  selected and the business refused stays the head: `kind`, `sys_id`, the
+  `biz_code` and `first_rejected_at_ns`, the reference time of the first
+  refused trigger for that row. After a leader change the new leader reports
+  it again once its own trigger is refused.
+- `refused` is set only on the leader, after a trigger the engine refused
+  before selecting any row, until a later trigger applies: `sys_code`,
+  `reason` and the trigger's `entry_index`. It is a defect to report.
+
+A refusal is `owner_refusal` (exit 4) with `reason.kind` `recovery_pending`
+(no entry applied yet), `owner_draining` or `owner_fatal`. Read the
+`scheduler` observation group for trigger counts and use the shipped
+[alert rules](#render-alert-rules) to monitor lag and refusals.
+
+Two member settings pace the leader's triggers:
+`scheduler_min_interval_ms` (`I`, default 100) and
+`scheduler_max_backoff_ms` (`M`, default 30,000), both counted in Raft
+ticks and rounded up. Adjacent attempts start at least `I` apart and fire at
+most one row each, so one leader drains about `1000 / I` rows per second
+however many fall due. After failures in a row the wait doubles from `I` up
+to `M`; a fired row or an empty head resets it. A business command does not
+reset it: after fixing the state a stalled head depends on, the next retry
+can wait up to `M`, while cancelling or moving the row clears it at once.
+
+A stalled head (`StatevecSchedulerHeadRejected`) stops every later task.
+Read the row with `query-records` by its `kind` and `sys_id`, then cancel or
+move it with a business command, or upgrade the Core. A system refusal
+(`StatevecSchedulerSystemRefusal`) is a platform defect: collect support data
+and report its code and reason.
 
 ## WAL retention and cleanup
 
 `query-wal-retention` reads one node's retention facts. `cleanup-wal` inspects,
 decides under the tool's policy and sends at most one bounded request, bound
 to the identities of that inspection. Neither is retried, and a later
-invocation always inspects again. The host repository's
-`docs/cluster-next/wal-cleanup.md` describes the policy and procedures.
+invocation always inspects again. Use the cluster-wide pass below for regular
+cleanup. Keep enough disk headroom for a new WAL segment and any history a
+pending member or Projector still needs.
 
 `wal_retention.status` has the node's `peer_id`, `role`, `membership_role`
 (`voter` or `learner`), `term`, `root_generation`, `storage_generation`, the
@@ -447,7 +614,7 @@ cleanup `target` bound to it, `durable_commit`, the retained
 `projector`, the owner's nullable `refusal`, and `filesystem`. `peers` is the
 leader's sample of every member's `matched` index and is `null` elsewhere.
 
-Single-member `cleanup-wal --admin-port PORT` reports category `wal_cleanup`
+Single-member `cleanup-wal --admin-addr ADDR` reports category `wal_cleanup`
 for that node.
 `decision.kind` is `request` with the deciding `rule` (`peer_wait`,
 `follower_default`, `leader_sample`, `low_voter_space`, `learner_eligible`,
@@ -460,7 +627,7 @@ terminal result was not observed.
 `cleanup-wal --members-file PATH --cluster-identity HEX` takes the Submit
 endpoint file described above and the verified deployment's cluster identity.
 The latter is required: omitted or malformed values return exit 2 before
-network access. It takes no `--admin-ip`, `--admin-port`, `--manual` or
+network access. It takes no `--admin-addr`, `--manual` or
 `--min-voter-space`. It reads each listed member's applied membership, then
 the leader's peer sample and all other inspections before sending any cleanup.
 Every selected target must match the expected cluster; a member without a
@@ -510,7 +677,7 @@ addition. Then wait for every run started before the edit to exit, at most
 four times the member count times `--timeout-ms`, and for each member such a
 run reported `unknown`, or every member after exit 6, until its
 `query-wal-retention` reports no `maintenance_busy` refusal. Then send
-`add-learner`. To remove a member, remove its entry only after every
+`add-member`. To remove a member, remove its entry only after every
 remaining member has applied the removal.
 
 When the run is scheduled, watch three conditions in its reports: a nonzero
@@ -525,9 +692,48 @@ schedule is not running, and nothing reclaims until it does.
 A node whose WAL filesystem fills up stops with exit code 5 and a typed
 `StorageFull` write cause at its next segment publication; a restart repeats
 the failure. Return space outside the node's data root or extend the volume,
-reopen the same root as `existing`, then request cleanup. The host
-repository's `docs/cluster-next/wal-cleanup.md` has the procedure and the
-space budget to keep.
+reopen the same root as `existing`, then check retention and request
+cleanup. Preserve the member's WAL and checkpoint files during recovery.
+
+## Check a fresh Projector before admission
+
+Run the check on the current leader after starting the candidate and before
+calling `add-member`. Stage the candidate in the same endpoint file the
+cleanup job uses. Verify that job uses `--peer-wait all` (the default) and
+excludes manual and low-space overrides. Wait for runs started on the old
+file to finish and for any unresolved cleanup they sent to settle, even if
+the latest status is idle. Use the [endpoint-file procedure above](#wal-retention-and-cleanup).
+
+```sh
+sv-admin --admin-addr "$leader" check-projector-join \
+  --cluster-identity "$cluster" --members-file "$staged_members" \
+  --peer-id "$learner" --expected-join-request-id "$join_id"
+```
+
+Use the running learner's join request ID from `query-self-description`.
+The staged file must list exactly the leader's settled applied membership
+plus that learner. The check confirms the history on those endpoints, the
+candidate's loaded continuous-history mode and empty durable offset, and
+external retention on the candidate and every voter. Each voter must
+retain from Raft index 1. Its reported `last_index` and `durable_commit`
+can trail the leader. The report lists the voter ranges and names affected
+peers and causes in `issues`.
+
+| Exit | Result |
+| --- | --- |
+| 0 | `projector_join_ready`. Every required observation passed. |
+| 2 | Invalid input before network access. |
+| 3 | I/O failure before any possible query send. |
+| 4 | `projector_join_mismatch`. An observation conflicts with the requested join, such as a missing prefix. Any incomplete samples appear in the same report. |
+| 5 | `projector_join_inconclusive`. A query may have been sent and the pass could not establish readiness. |
+| 6 | The report could not be written after a possible query send. |
+
+When exit 5 reports only `maintenance_busy`, wait for maintenance, capture or
+freeze to settle. Keep the staged file and timer in place and rerun the
+whole check against the current leader. Each pass samples every voter
+afresh for a result of 0. Samples come from each voter's read time. The
+command issues only queries and reserves no history. A learner with a saved
+durable offset uses the existing recovery procedure.
 
 ## Render alert rules
 
@@ -548,8 +754,10 @@ of `too_large`, `malformed` (with serde's `line` and `column`),
 `invalid_maintenance_max`, `invalid_mount_point`, `too_many_annotations`,
 `invalid_annotation` or `duplicate_annotation`. No reason echoes input text.
 Exit 3 is `io_failure` with `stage` `inputs` or `output`; an existing output
-is `AlreadyExists`. The host repository's `docs/cluster-next/alerts.md`
-defines the inputs schema.
+is `AlreadyExists`. Start from the `alert-inputs.json` in the selected
+bundle profile. Fill in the deployment's members, mount paths and alert
+thresholds. The bundle includes `monitoring/statevec-alerts.yml` and
+`monitoring/statevec-dashboard.json`.
 
 ## Support collection
 
@@ -559,18 +767,28 @@ opens the data root, a WAL or checkpoint file, a Core artifact or a plugin's
 own configuration. It sends only read-only queries.
 
 - `config.json` records allowlisted fields of the node configuration file
-  (identities, addresses, paths and limits). Other fields are counted in
-  `unlisted_fields`, never copied. Support checks the `statevec.node-config` format and
+  (identities, addresses, paths and limits), and within the plugin and log
+  objects only their known fields. Unknown fields, at any level, are
+  counted in `unlisted_fields`, never copied; the Projector plugin's
+  `config_path` is left out and not counted. A known field is copied only
+  as its own JSON type (a string, an unsigned integer, a boolean, a list of
+  unsigned integers or a known object), or as `null`. A field of another
+  type, as in a broken configuration, is listed in `mistyped_fields` by its
+  dotted name with the type expected, never copied. Support checks the `statevec.node-config` format and
   version before using any settings. A missing or different format records
   `unsupported_format`. An unsupported 16-bit version records
   `unsupported_version`. In either case support keeps the local diagnostics,
   skips online collection even with an explicit endpoint, and exits 5.
 - `diagnostics.json`: the structured terminal diagnostics found in the
-  service log `--log-file` and its rotated predecessors `PATH.1` to `PATH.4`,
-  newest file first, reading at most 16 MiB from the end. Other lines are
+  service log `--log-file` and its rotated predecessors `PATH.1` to `PATH.16`,
+  newest file first, reading the newest 16 MiB. Other lines are
   counted, never copied. Each file has a status: `read` (with
   `started_mid_record`, `incomplete_last_record` and `changed_during_read`),
   `absent`, `symlink`, `not_regular_file`, an I/O cause, or `input_limit`.
+  Older history than that window is left unread and reported as
+  `input_limited: true`; it does not make the collection partial. The window
+  is partial only when a file in it could not be read or changed while it
+  was read, for example by a rotation.
   A symlink is never followed. The rendered `detail` of each record is left
   out.
 - With `--latest-start`, `diagnostics.json` also records `panics` from the
@@ -594,12 +812,14 @@ own configuration. It sends only read-only queries.
 - The same file reports the node's `crash_dump_collector` and
   `panic_text_sink` startup checks. `start_checks_source` and
   `start_checks_process` identify the live diagnostics page or the selected
-  invocation's terminal record. An earlier boot's recorded checks retain
-  that boot ID. Unavailable readings are null.
+  invocation's terminal record, judged over the log file and the journal
+  together: records of two processes leave them null. An earlier boot's
+  recorded checks retain that boot ID, and its record stays in `records` as
+  history from either source. Unavailable readings are null.
 - `observations-GROUP.json` for every observation group and `packages.json`
   (Core residency, provisioned and active Core pages), when the admin endpoint
-  answers. Explicit `--admin-port` with optional `--admin-ip` overrides the
-  local configuration's `admin_listen_ip`/`admin_listen_port`. A wildcard
+  answers. Explicit `--admin-addr` overrides the
+  local configuration's `admin_listen_addr`. A wildcard
   listen address needs an explicit concrete destination. Local config/log
   collection stays local even when queries use a remote endpoint.
   Without that explicit destination, `explicit_endpoint_required` preserves
@@ -613,13 +833,16 @@ own configuration. It sends only read-only queries.
   local-only bundle. The first Node observation must match that identity and
   the configured peer ID. Later observation pages must have that same process
   scope; package reads are bracketed by Node observations of that process.
+  `peer-routes` pages must name one routes table: when a reload lands
+  between two pages the group is read again from its first page, and after
+  three reads it stops incomplete with `routes_changed`.
   An unreachable endpoint or identity mismatch stops later queries; foreign
   rows are not kept. A retired `admin_socket_path` is invalid configuration,
   even though the collector can still recover the local configuration/logs.
 - `manifest.json`: the tool's build, times, inputs, host boot ID, limits,
   source statuses, `current_cause`, the files with their SHA-256 and the
   omitted items. `--release-manifest` adds `declared_digests`, copied from a
-  `{"format": "statevec.release-manifest", "version": 1,
+  `{"format_type": "statevec.release-manifest", "format_version": 1,
   "digests": {NAME: SHA256_HEX}}` file and labelled as
   declared: nothing is computed over a binary or package to fill them.
 
@@ -632,7 +855,14 @@ record has a cluster identity, it equals `--cluster-identity` (the
 `cluster_identity` of any running member's `node` observations; with none
 running, take it from an earlier bundle's `observations-node.json`). A start
 identity is 1–64 ASCII letters, digits, `-`, `_` or `.`, the identities the
-node records. An attributed record keeps its `exit_code` and `outcome`,
+node records. Support judges the log file's records and the journal's records
+of the latest start together. One process writes one terminal record, so the
+same record in both is one cause; two that differ leave `current_cause`
+`unknown` with reason `conflicting_records`, and `diagnostics.json` keeps
+both. Of its 64 log file records, those of the latest start, on any boot,
+are kept first and the newest earlier records fill the rest, all in time
+order. A difference means evidence from elsewhere, such as a copied or edited
+log file or another process run under the same invocation. An attributed record keeps its `exit_code` and `outcome`,
 which the exit code decides: `stopped` (exit 0 without a failure),
 `returned_projector_custody` (exit 7, a requested stop that returned the
 Projector's unsent frame for the next start to replay; not a fault) or
@@ -666,8 +896,8 @@ the first rotation; it keeps every file written. The manifest's `endpoint` is
 `answered` when some query returned the node's reply, and `no_reply` when
 every exchange failed or timed out, as with a stopped process. Exit 2
 `support_output_in_data_root` refuses an `--output` at or below the
-configuration's `data_root`, and `support_output_in_checkpoint_root` one at
-or below its `checkpoint_root`, through symbolic links too, before anything
+configuration's `data_dir`, and `support_output_in_checkpoint_root` one at
+or below its `checkpoint_dir`, through symbolic links too, before anything
 is written. Exit 3 is `io_failure` at stage
 `output`: the directory exists already or could not be written;
 `written_files` counts the files it holds.
@@ -690,8 +920,14 @@ It only reads: per member, the Core residency
 page, applied membership, WAL retention, selected checkpoint and, on a member claiming
 leadership, pending lifecycle, then the node page and residency again. Both
 residency readings must name the same `instance` and `generation`. It sends no write,
-keeps no state and never stops or starts a node. The host repository's
-`docs/cluster-next/restart.md` gives the procedure around it.
+keeps no state and never stops or starts a node.
+
+Restart one member at a time. Transfer leadership before stopping a leader
+when a healthy target is available. Save a passing `--stop` report before
+stopping the process, restart the service on the same roots, and use that
+report with `--returned`. Wait for a passing return check before moving to
+another member. Keep the quorum and leave client traffic running so the
+return check can observe a new commit.
 
 `--stop PEER` decides whether that member can be stopped now: stable
 membership equal to the file, one leader at the highest term that every
@@ -714,6 +950,11 @@ fixed; a restart after that first valid sample ends this invocation with
 serve and, for continuous history, consume through the barrier.
 If the leader commit does not exceed both fixed log indices,
 the member reports `waiting_for_commit`.
+`--expected-projector-sha256 HEX` also reads `PEER`'s `projector` page
+inside the same residency readings: its `package` row must name artifact
+`HEX`. Otherwise `PEER` reports `projector_package` with `expected` and the
+`observed` digest, null without a Projector or the row. The `returned`
+object then carries `expected_projector_sha256` and `projector_sha256`.
 
 `--wait-ms` (at most 86400000) sets one deadline. `--stop` defaults to 0,
 one sample, which can report a member behind under continuous writes.
@@ -758,6 +999,49 @@ failure. A passing
 | 3 | No request reached any node, or the file or stop report could not be read. |
 | 2 | Invalid options, an invalid file, a peer the file does not list, or a stop report that is not a passing `--stop` report for that peer. |
 
+## What a command leaves in node.log
+
+The node writes structured event lines (`target=statevec::event`) to its
+service log. The events below correspond to administration commands.
+
+Every mutating request writes `admin_request` when the node has decoded it,
+with `command`, the client address `from` and the request's ids and numbers
+(`target_peer`, `member`, `term`, `index`, `add_learners`, `remove_peers`,
+`version`), and `admin_reply` when it answers, with `result` (`accepted`,
+`refused`, `completed`, `failed` or `unknown`), `reply`, a refusal's cause
+as `reason`, and `duration_ms`. For `operator-stream` the result follows the
+batch reply it carries, named by `disposition`: a `retryable_next` or
+`conflict` reply is `refused`, an admitted one `accepted`, and
+`processed_result_unavailable` is `unknown`, since it proves the stream
+position covered but not by this intent. `unknown` means the owner did not
+answer within its wait: the request may still be carried out, so read the
+outcome line below or query the node. The admin port has no authentication;
+the client address is the only identity it records. A request retried with
+the same arguments from the same IP address (each exchange uses a new port)
+and refused with the same reply and cause writes one request and one reply
+line per 10 s; the outcome that ends the retries writes its request line,
+and its reply carries `suppressed=N`. A request with other arguments, or a
+refusal with another cause, always writes its own lines. Read-only commands
+(`query-*`, the presence and package checks, record lookup and observations)
+write nothing.
+
+The component that carries the request out writes its outcome, also after
+an `unknown` reply:
+
+| Command | Outcome lines |
+| --- | --- |
+| `transfer-leader` | `leader_transfer` (`started`, `expired`, `lost_leadership`); a completed transfer is a `role_changed` |
+| `add-member`, `promote-learner`, `enter-joint`, `leave-joint`, `remove-peer` | `membership_proposed`, then `membership_applied` |
+| `request-checkpoint` | `checkpoint_requested` with `target_index`, then `checkpoint_started` and `checkpoint_selected` |
+| `cleanup-wal` | `wal_cleanup` for every request, never limited; `wal_cleanup_blocked` when an outcome turns `refused` or `failed`, `wal_cleanup_unblocked` at the next `completed` or `accepted` |
+| `prepare-core` | `core_preparing`, then `core_prepared` with its `result` |
+| `operator-stream` (Core lifecycle batches) | `operator_batch_admitted`, then `core_activated` when an applied entry switches the Core version |
+| `reload-peer-routes` | `peer_routes_reloaded` with the `added`, `changed` and `removed` peer IDs |
+| `core-debug-log enable`, `core-debug-log disable` | the `core_debug_log:` records |
+
+Stopping a node is a signal, not an admin request: it writes
+`node_stopping` with `reason=signal` and, at the end, `owner_stopped`.
+
 ## Saved intents and collections
 
 Before switching development nodes, SDKs and admin tools to the shared CRC
@@ -788,6 +1072,8 @@ versions and callback input. They do not rewrite a prior-format intent or
 choose another migration mode. Only readonly migration, compatible zero-span
 field additions and new empty kinds are supported; see
 [initialization and migration](core-plugins.md#initialization-and-migration).
+Follow the [installed InPlace procedure](core-plugins.md#run-an-installed-inplace-upgrade)
+to prepare the members, submit and reconcile an intent, and verify activation.
 
 `collect` and `combine` replace a network admin surface. Run `collect` on every
 voter and learner, keep each JSON file, then run `combine` against the
